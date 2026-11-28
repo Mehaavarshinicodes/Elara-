@@ -161,6 +161,7 @@ _yolo_models: Dict[str, YOLO] = {}
 _face_identifier: Optional[FaceIdentifier] = None
 _INFER_DEVICE = 0 if torch.cuda.is_available() else "cpu"
 _INFER_HALF = bool(torch.cuda.is_available())
+_WEBCAM_IMGSZ = 320
 _STREAM_IMGSZ = 480
 _MAX_STREAM_WIDTH = 720
 
@@ -196,15 +197,16 @@ def _warmup_ai_components() -> None:
     try:
         model, _ = get_ai_components("yolo26n.pt")
         dummy = np.zeros((360, 640, 3), dtype=np.uint8)
-        model.predict(
-            dummy,
-            classes=[0],
-            conf=0.35,
-            imgsz=_STREAM_IMGSZ,
-            device=_INFER_DEVICE,
-            half=_INFER_HALF,
-            verbose=False,
-        )
+        predict_kwargs = {
+            "classes": [0],
+            "conf": 0.35,
+            "imgsz": _WEBCAM_IMGSZ,
+            "device": _INFER_DEVICE,
+            "verbose": False,
+        }
+        if _INFER_HALF:
+            predict_kwargs["half"] = True
+        model.predict(dummy, **predict_kwargs)
     except Exception:
         pass
 
@@ -256,17 +258,19 @@ def _process_frame_with_model(
     """Run exact YOLO + ByteTrack + YuNet/SFace FaceIdentifier + PersonClassifier pipeline."""
     t0 = time.perf_counter()
 
-    results = model.track(
-        frame,
-        persist=True,
-        tracker="bytetrack.yaml",
-        classes=[0],
-        conf=conf,
-        imgsz=imgsz,
-        device=_INFER_DEVICE,
-        half=_INFER_HALF,
-        verbose=False,
-    )
+    track_kwargs = {
+        "persist": True,
+        "tracker": "bytetrack.yaml",
+        "classes": [0],
+        "conf": conf,
+        "imgsz": imgsz,
+        "device": _INFER_DEVICE,
+        "verbose": False,
+    }
+    if _INFER_HALF:
+        track_kwargs["half"] = True
+
+    results = model.track(frame, **track_kwargs)
 
     active_people = 0
     detected_staff = []
@@ -289,12 +293,12 @@ def _process_frame_with_model(
 
                 existing = session.classifier.get(int(tid))
                 already_known = existing is not None and existing.face_name is not None
-                # Run YuNet+SFace on first sighting or every 3rd frame if unknown; re-verify known staff every 12th frame
+                # Run YuNet+SFace on first sighting or every 5th frame if unknown; re-verify known staff every 30th frame
                 should_check = (
                     check_face_every_frame
                     or existing is None
-                    or (not already_known and frame_idx % 3 == 0)
-                    or (already_known and frame_idx % 12 == 0)
+                    or (not already_known and frame_idx % 5 == 0)
+                    or (already_known and frame_idx % 30 == 0)
                 )
 
                 if should_check and (x2 - x1) >= 28 and (y2 - y1) >= 40:
@@ -838,7 +842,7 @@ async def ws_webcam_inference(websocket: WebSocket):
             log_events=True,
             check_face_every_frame=False,
             draw_frame=False,
-            imgsz=_STREAM_IMGSZ,
+            imgsz=_WEBCAM_IMGSZ,
         )
         return telemetry
 
