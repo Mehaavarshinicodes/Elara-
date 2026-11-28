@@ -79,11 +79,27 @@ interface EventRow {
   timestamp: string;
 }
 
+interface DetectionBox {
+  track_id: number;
+  label: string;
+  role: string;
+  category: string;
+  is_worker?: boolean;
+  color_hex?: string;
+  badge_text?: string;
+  confidence: number;
+  box: [number, number, number, number];
+}
+
 interface StreamTelemetry {
+  frame_w?: number;
+  frame_h?: number;
   active_people: number;
   detected_staff: DetectedStaff[];
+  detections?: DetectionBox[];
   frame_idx: number;
   inference_ms?: number;
+  fps?: number;
   counts?: { workers: number; customers: number };
   running?: boolean;
 }
@@ -120,7 +136,6 @@ export function ProjectPage({ onBackHome }: ProjectPageProps) {
   const [wcConf, setWcConf] = useState(0.35);
   const [wcModel, setWcModel] = useState('yolo26n.pt');
   const [wcRunning, setWcRunning] = useState(false);
-  const [wcAnnotatedSrc, setWcAnnotatedSrc] = useState<string | null>(null);
   const [wcError, setWcError] = useState<string | null>(null);
   const [wcTelemetry, setWcTelemetry] = useState<StreamTelemetry>({
     active_people: 0,
@@ -130,7 +145,9 @@ export function ProjectPage({ onBackHome }: ProjectPageProps) {
 
   const videoElemRef = useRef<HTMLVideoElement | null>(null);
   const captureCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const overlayCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const mediaStreamRef = useRef<MediaStream | null>(null);
+  const wsRef = useRef<WebSocket | null>(null);
   const wcRunningRef = useRef(false);
 
   // Video & Snapshot analysis state
@@ -176,7 +193,7 @@ export function ProjectPage({ onBackHome }: ProjectPageProps) {
 
   const fetchStaff = useCallback(async () => {
     try {
-      const res = await fetch('/api/elara/staff');
+      const res = await fetch('/api/elara/staff', { credentials: 'include' });
       if (!res.ok) return;
       const data = await res.json();
       setStaffList(data.staff || []);
@@ -192,7 +209,9 @@ export function ProjectPage({ onBackHome }: ProjectPageProps) {
         role: roleFilter,
         limit: '200',
       });
-      const res = await fetch(`/api/elara/events?${params.toString()}`);
+      const res = await fetch(`/api/elara/events?${params.toString()}`, {
+        credentials: 'include',
+      });
       if (!res.ok) return;
       const data = await res.json();
       setEvents(data.events || []);
@@ -218,13 +237,29 @@ export function ProjectPage({ onBackHome }: ProjectPageProps) {
   const stopWebcam = useCallback(async () => {
     wcRunningRef.current = false;
     setWcRunning(false);
+    if (wsRef.current) {
+      try {
+        wsRef.current.close();
+      } catch {
+        // ignore
+      }
+      wsRef.current = null;
+    }
     if (mediaStreamRef.current) {
       mediaStreamRef.current.getTracks().forEach((t) => t.stop());
       mediaStreamRef.current = null;
     }
+    const overlay = overlayCanvasRef.current;
+    if (overlay) {
+      const ctx = overlay.getContext('2d');
+      ctx?.clearRect(0, 0, overlay.width, overlay.height);
+    }
     if (webcamMode === 'server') {
       try {
-        await fetch(`/api/elara/video/stop/webcam_${camIndex}`, { method: 'POST' });
+        await fetch(`/api/elara/video/stop/webcam_${camIndex}`, {
+          method: 'POST',
+          credentials: 'include',
+        });
       } catch {
         // ignore
       }
@@ -234,18 +269,35 @@ export function ProjectPage({ onBackHome }: ProjectPageProps) {
   useEffect(() => {
     return () => {
       wcRunningRef.current = false;
+      if (wsRef.current) {
+        try {
+          wsRef.current.close();
+        } catch {
+          // ignore
+        }
+      }
       if (mediaStreamRef.current) {
         mediaStreamRef.current.getTracks().forEach((t) => t.stop());
       }
     };
   }, []);
 
+  // Push live confidence/model updates to active WebSocket session
+  useEffect(() => {
+    const ws = wsRef.current;
+    if (wcRunning && webcamMode === 'browser' && ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify({ conf: wcConf, model_name: wcModel }));
+    }
+  }, [wcConf, wcModel, wcRunning, webcamMode]);
+
   // Poll telemetry when Server OpenCV webcam is active
   useEffect(() => {
     if (!wcRunning || webcamMode !== 'server') return;
     const id = window.setInterval(async () => {
       try {
-        const res = await fetch(`/api/elara/video/telemetry/webcam_${camIndex}`);
+        const res = await fetch(`/api/elara/video/telemetry/webcam_${camIndex}`, {
+          credentials: 'include',
+        });
         if (res.ok) {
           const data = await res.json();
           setWcTelemetry(data);
@@ -253,7 +305,7 @@ export function ProjectPage({ onBackHome }: ProjectPageProps) {
       } catch {
         // ignore
       }
-    }, 600);
+    }, 500);
     return () => window.clearInterval(id);
   }, [wcRunning, webcamMode, camIndex]);
 
@@ -262,7 +314,9 @@ export function ProjectPage({ onBackHome }: ProjectPageProps) {
     if (!videoStreaming || !uploadedVideoId) return;
     const id = window.setInterval(async () => {
       try {
-        const res = await fetch(`/api/elara/video/telemetry/${uploadedVideoId}`);
+        const res = await fetch(`/api/elara/video/telemetry/${uploadedVideoId}`, {
+          credentials: 'include',
+        });
         if (res.ok) {
           const data = await res.json();
           setVideoTelemetry(data);
@@ -270,9 +324,65 @@ export function ProjectPage({ onBackHome }: ProjectPageProps) {
       } catch {
         // ignore
       }
-    }, 600);
+    }, 500);
     return () => window.clearInterval(id);
   }, [videoStreaming, uploadedVideoId]);
+
+  const drawOverlayDetections = useCallback((data: StreamTelemetry) => {
+    const overlay = overlayCanvasRef.current;
+    const vid = videoElemRef.current;
+    if (!overlay || !vid) return;
+
+    const dispW = overlay.clientWidth || vid.clientWidth || 640;
+    const dispH = overlay.clientHeight || vid.clientHeight || 360;
+    if (overlay.width !== dispW || overlay.height !== dispH) {
+      overlay.width = dispW;
+      overlay.height = dispH;
+    }
+
+    const ctx = overlay.getContext('2d');
+    if (!ctx) return;
+    ctx.clearRect(0, 0, dispW, dispH);
+
+    const srcW = data.frame_w || 512;
+    const srcH = data.frame_h || 288;
+    const scale = Math.min(dispW / srcW, dispH / srcH);
+    const offsetX = (dispW - srcW * scale) / 2;
+    const offsetY = (dispH - srcH * scale) / 2;
+
+    // Top HUD strip matching model HUD
+    ctx.fillStyle = 'rgba(15, 15, 25, 0.82)';
+    ctx.fillRect(0, 0, dispW, 36);
+    ctx.fillStyle = '#E6E6FF';
+    ctx.font = '600 13px "Plus Jakarta Sans", Inter, sans-serif';
+    ctx.fillText(
+      `Elara Live Webcam  |  People: ${data.active_people}  |  Staff: ${(data.detected_staff || []).length}  |  Frame: #${data.frame_idx}`,
+      14,
+      23,
+    );
+
+    for (const det of data.detections || []) {
+      const [bx1, by1, bx2, by2] = det.box;
+      const x = offsetX + bx1 * scale;
+      const y = offsetY + by1 * scale;
+      const w = (bx2 - bx1) * scale;
+      const h = (by2 - by1) * scale;
+      const color = det.color_hex || '#FF8C00';
+
+      ctx.strokeStyle = color;
+      ctx.lineWidth = det.is_worker ? 3 : 2;
+      ctx.strokeRect(x, y, w, h);
+
+      ctx.font = '600 12px "DM Sans", sans-serif';
+      const tw = ctx.measureText(det.label).width + 10;
+      const lh = 22;
+      const ly = Math.max(36, y - lh);
+      ctx.fillStyle = color;
+      ctx.fillRect(x, ly, tw, lh);
+      ctx.fillStyle = '#000000';
+      ctx.fillText(det.label, x + 5, ly + 15);
+    }
+  }, []);
 
   const startWebcam = async () => {
     setWcError(null);
@@ -284,7 +394,7 @@ export function ProjectPage({ onBackHome }: ProjectPageProps) {
 
     try {
       const stream = await navigator.mediaDevices.getUserMedia({
-        video: { width: { ideal: 960 }, height: { ideal: 540 } },
+        video: { width: { ideal: 640 }, height: { ideal: 360 }, frameRate: { ideal: 30 } },
         audio: false,
       });
       mediaStreamRef.current = stream;
@@ -292,69 +402,84 @@ export function ProjectPage({ onBackHome }: ProjectPageProps) {
         videoElemRef.current.srcObject = stream;
         await videoElemRef.current.play();
       }
-      await fetch('/api/elara/reset-session', {
-        method: 'POST',
-        body: new URLSearchParams({ session_id: 'browser_webcam' }),
-      }).catch(() => {});
+
+      const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+      const wsUrl = `${proto}//${window.location.host}/api/elara/ws/webcam?conf=${encodeURIComponent(wcConf)}&model_name=${encodeURIComponent(wcModel)}`;
+      const ws = new WebSocket(wsUrl);
+      wsRef.current = ws;
 
       wcRunningRef.current = true;
       setWcRunning(true);
 
-      let frameCounter = 0;
-      const loopFrames = async () => {
-        while (wcRunningRef.current) {
-          const vid = videoElemRef.current;
-          const canvas = captureCanvasRef.current;
-          if (!vid || !canvas || vid.readyState < 2) {
-            await new Promise((r) => setTimeout(r, 80));
-            continue;
+      let lastSentAt = performance.now();
+      let fpsEma = 0;
+
+      const sendNextFrame = () => {
+        if (!wcRunningRef.current || ws.readyState !== WebSocket.OPEN) return;
+        const vid = videoElemRef.current;
+        const canvas = captureCanvasRef.current;
+        if (!vid || !canvas || vid.readyState < 2) {
+          window.setTimeout(sendNextFrame, 30);
+          return;
+        }
+        const vw = vid.videoWidth || 640;
+        const vh = vid.videoHeight || 360;
+        const targetW = Math.min(512, vw);
+        const targetH = Math.max(1, Math.round((vh * targetW) / vw));
+        if (canvas.width !== targetW || canvas.height !== targetH) {
+          canvas.width = targetW;
+          canvas.height = targetH;
+        }
+        const ctx = canvas.getContext('2d');
+        if (!ctx) return;
+        ctx.drawImage(vid, 0, 0, targetW, targetH);
+
+        canvas.toBlob(
+          (blob) => {
+            if (!blob || !wcRunningRef.current || ws.readyState !== WebSocket.OPEN) return;
+            lastSentAt = performance.now();
+            ws.send(blob);
+          },
+          'image/jpeg',
+          0.68,
+        );
+      };
+
+      ws.onopen = () => {
+        sendNextFrame();
+      };
+
+      ws.onmessage = (evt) => {
+        if (!wcRunningRef.current) return;
+        try {
+          const data: StreamTelemetry = JSON.parse(evt.data);
+          const rtt = Math.max(1, performance.now() - lastSentAt);
+          const instFps = 1000 / rtt;
+          fpsEma = fpsEma === 0 ? instFps : fpsEma * 0.75 + instFps * 0.25;
+          const enriched = { ...data, fps: Math.round(fpsEma * 10) / 10 };
+          setWcTelemetry(enriched);
+          drawOverlayDetections(enriched);
+          if (data.frame_idx % 20 === 0) {
+            fetchMetrics();
           }
-          canvas.width = vid.videoWidth || 640;
-          canvas.height = vid.videoHeight || 480;
-          const ctx = canvas.getContext('2d');
-          if (!ctx) break;
-          ctx.drawImage(vid, 0, 0, canvas.width, canvas.height);
+        } catch {
+          // ignore malformed payload
+        }
+        sendNextFrame();
+      };
 
-          const blob: Blob | null = await new Promise((resolve) =>
-            canvas.toBlob((b) => resolve(b), 'image/jpeg', 0.85),
-          );
-          if (!blob || !wcRunningRef.current) break;
-
-          frameCounter += 1;
-          const fd = new FormData();
-          fd.append('file', blob, 'frame.jpg');
-          fd.append('session_id', 'browser_webcam');
-          fd.append('conf', String(wcConf));
-          fd.append('model_name', wcModel);
-          fd.append('frame_idx', String(frameCounter));
-          fd.append('log_events', 'true');
-
-          try {
-            const res = await fetch('/api/elara/infer-frame', { method: 'POST', body: fd });
-            if (!res.ok) throw new Error(`Inference failed (${res.status})`);
-            const data = await res.json();
-            if (wcRunningRef.current) {
-              setWcAnnotatedSrc(data.image_base64);
-              setWcTelemetry({
-                active_people: data.active_people,
-                detected_staff: data.detected_staff || [],
-                frame_idx: data.frame_idx,
-                inference_ms: data.inference_ms,
-                counts: data.counts,
-              });
-              if (frameCounter % 15 === 0) {
-                fetchMetrics();
-              }
-            }
-          } catch (err) {
-            setWcError(err instanceof Error ? err.message : 'Backend inference error');
-            await stopWebcam();
-            break;
-          }
+      ws.onerror = () => {
+        if (wcRunningRef.current) {
+          setWcError('WebSocket stream error. Ensure Elara backend is running on port 8000.');
+          stopWebcam();
         }
       };
 
-      loopFrames();
+      ws.onclose = (ev) => {
+        if (ev.code === 4401) {
+          refreshAuth();
+        }
+      };
     } catch (err) {
       setWcError(
         err instanceof Error
@@ -385,7 +510,11 @@ export function ProjectPage({ onBackHome }: ProjectPageProps) {
         fd.append('frame_idx', '1');
         fd.append('single_image', 'true');
         fd.append('log_events', 'true');
-        const res = await fetch('/api/elara/infer-frame', { method: 'POST', body: fd });
+        const res = await fetch('/api/elara/infer-frame', {
+          method: 'POST',
+          credentials: 'include',
+          body: fd,
+        });
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const data = await res.json();
         setSnapshotAnnotated(data.image_base64);
@@ -412,7 +541,11 @@ export function ProjectPage({ onBackHome }: ProjectPageProps) {
     const fd = new FormData();
     fd.append('file', file);
     try {
-      const res = await fetch('/api/elara/video/upload', { method: 'POST', body: fd });
+      const res = await fetch('/api/elara/video/upload', {
+        method: 'POST',
+        credentials: 'include',
+        body: fd,
+      });
       if (!res.ok) throw new Error(`Upload failed (HTTP ${res.status})`);
       const data = await res.json();
       setUploadedVideoId(data.video_id);
@@ -425,7 +558,10 @@ export function ProjectPage({ onBackHome }: ProjectPageProps) {
   const stopUploadedVideoStream = async () => {
     setVideoStreaming(false);
     if (uploadedVideoId) {
-      await fetch(`/api/elara/video/stop/${uploadedVideoId}`, { method: 'POST' }).catch(() => {});
+      await fetch(`/api/elara/video/stop/${uploadedVideoId}`, {
+        method: 'POST',
+        credentials: 'include',
+      }).catch(() => {});
       fetchMetrics();
     }
   };
@@ -433,7 +569,7 @@ export function ProjectPage({ onBackHome }: ProjectPageProps) {
   const funnelMax = Math.max(1, metrics.funnel.entered, metrics.funnel.active, metrics.funnel.exited);
 
   return (
-    <main className="relative z-10 min-h-screen pt-20 pb-16 px-4 sm:px-8">
+    <main className="relative z-10 min-h-screen bg-[#FAFAF8] pt-20 pb-16 px-4 sm:px-8">
       <div className="max-w-6xl mx-auto space-y-6">
         {/* Top Project Banner */}
         <section className="editorial-panel rounded-2xl p-6 sm:p-8 flex flex-col lg:flex-row lg:items-center lg:justify-between gap-6">
@@ -708,8 +844,26 @@ export function ProjectPage({ onBackHome }: ProjectPageProps) {
             <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
               <div className="lg:col-span-8">
                 <div className="relative aspect-video w-full overflow-hidden rounded-xl border border-[#E5E7EB] bg-[#0F172A] flex items-center justify-center">
-                  <video ref={videoElemRef} className="hidden" playsInline muted />
                   <canvas ref={captureCanvasRef} className="hidden" />
+
+                  <video
+                    ref={videoElemRef}
+                    className={
+                      wcRunning && webcamMode === 'browser'
+                        ? 'w-full h-full object-contain'
+                        : 'hidden'
+                    }
+                    playsInline
+                    muted
+                  />
+                  <canvas
+                    ref={overlayCanvasRef}
+                    className={
+                      wcRunning && webcamMode === 'browser'
+                        ? 'pointer-events-none absolute inset-0 w-full h-full'
+                        : 'hidden'
+                    }
+                  />
 
                   {wcRunning && webcamMode === 'server' ? (
                     <img
@@ -717,13 +871,7 @@ export function ProjectPage({ onBackHome }: ProjectPageProps) {
                       alt="Elara Server Webcam Stream"
                       className="w-full h-full object-contain"
                     />
-                  ) : wcRunning && wcAnnotatedSrc ? (
-                    <img
-                      src={wcAnnotatedSrc}
-                      alt="Elara Annotated Live Webcam"
-                      className="w-full h-full object-contain"
-                    />
-                  ) : (
+                  ) : !wcRunning ? (
                     <div className="text-center px-6 space-y-2">
                       <Camera className="w-10 h-10 text-slate-400 mx-auto" />
                       <p className="text-sm font-medium text-slate-200">
@@ -733,7 +881,7 @@ export function ProjectPage({ onBackHome }: ProjectPageProps) {
                         Click &ldquo;Start Live Webcam&rdquo; to stream live detections, tracking IDs, and staff role classification.
                       </p>
                     </div>
-                  )}
+                  ) : null}
                 </div>
               </div>
 
@@ -758,6 +906,11 @@ export function ProjectPage({ onBackHome }: ProjectPageProps) {
                     {wcTelemetry.inference_ms !== undefined && (
                       <div>
                         Latency: <span className="font-mono font-medium text-[#111827]">{wcTelemetry.inference_ms} ms</span>
+                      </div>
+                    )}
+                    {wcTelemetry.fps !== undefined && (
+                      <div>
+                        Stream: <span className="font-mono font-medium text-[#0D9488]">{wcTelemetry.fps} FPS</span>
                       </div>
                     )}
                     {wcTelemetry.counts && (

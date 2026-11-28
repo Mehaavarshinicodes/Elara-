@@ -7,7 +7,7 @@ interface AuthGateProps {
 
 export function AuthGate({ onBackHome }: AuthGateProps) {
   return (
-    <main className="relative z-10 min-h-screen pt-20 pb-16 px-5 sm:px-8 flex items-center justify-center">
+    <main className="relative z-10 min-h-screen bg-[#FAFAF8] pt-20 pb-16 px-5 sm:px-8 flex items-center justify-center">
       <section
         aria-labelledby="auth-gate-heading"
         className="w-full max-w-lg editorial-panel rounded-2xl p-8 sm:p-11 text-center space-y-6"

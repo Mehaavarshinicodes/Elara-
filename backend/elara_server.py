@@ -8,7 +8,9 @@ while exposing live inference, video streaming, staff directory, and event endpo
 for the Elara web frontend.
 """
 
+import asyncio
 import base64
+from contextlib import asynccontextmanager
 import csv
 import hashlib
 import hmac
@@ -25,7 +27,8 @@ from typing import Dict, List, Optional
 
 import cv2
 import numpy as np
-from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request, UploadFile
+import torch
+from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from google.auth.transport import requests as google_requests
@@ -151,11 +154,23 @@ def log_event_to_db(event_type: str, person_id: str, role: str = "customer", zon
 
 
 # ---------------------------------------------------------------------------
-# Lazy-loaded AI Pipeline State (Thread-Safe)
+# Pre-warmed AI Pipeline State (Thread-Safe)
 # ---------------------------------------------------------------------------
 _model_lock = threading.Lock()
 _yolo_models: Dict[str, YOLO] = {}
 _face_identifier: Optional[FaceIdentifier] = None
+_INFER_DEVICE = 0 if torch.cuda.is_available() else "cpu"
+_INFER_HALF = bool(torch.cuda.is_available())
+_STREAM_IMGSZ = 480
+_MAX_STREAM_WIDTH = 720
+
+
+def _resize_for_stream(frame: np.ndarray, max_width: int = _MAX_STREAM_WIDTH) -> np.ndarray:
+    h, w = frame.shape[:2]
+    if w <= max_width:
+        return frame
+    scale = max_width / float(w)
+    return cv2.resize(frame, (max_width, max(1, int(h * scale))), interpolation=cv2.INTER_AREA)
 
 
 def get_ai_components(model_name: str = "yolo26n.pt"):
@@ -174,6 +189,24 @@ def get_ai_components(model_name: str = "yolo26n.pt"):
                 known_dir=os.path.join(BASE_DIR, "known_people"),
             )
         return _yolo_models[safe_name], _face_identifier
+
+
+def _warmup_ai_components() -> None:
+    """Pre-load default YOLO26 + YuNet/SFace weights and run one dummy inference pass."""
+    try:
+        model, _ = get_ai_components("yolo26n.pt")
+        dummy = np.zeros((360, 640, 3), dtype=np.uint8)
+        model.predict(
+            dummy,
+            classes=[0],
+            conf=0.35,
+            imgsz=_STREAM_IMGSZ,
+            device=_INFER_DEVICE,
+            half=_INFER_HALF,
+            verbose=False,
+        )
+    except Exception:
+        pass
 
 
 class PipelineSession:
@@ -217,6 +250,8 @@ def _process_frame_with_model(
     hud_prefix: str = "Elara Live Vision",
     log_events: bool = True,
     check_face_every_frame: bool = False,
+    draw_frame: bool = True,
+    imgsz: int = _STREAM_IMGSZ,
 ):
     """Run exact YOLO + ByteTrack + YuNet/SFace FaceIdentifier + PersonClassifier pipeline."""
     t0 = time.perf_counter()
@@ -227,12 +262,16 @@ def _process_frame_with_model(
         tracker="bytetrack.yaml",
         classes=[0],
         conf=conf,
+        imgsz=imgsz,
+        device=_INFER_DEVICE,
+        half=_INFER_HALF,
         verbose=False,
     )
 
     active_people = 0
     detected_staff = []
     detections = []
+    fh, fw = frame.shape[:2]
 
     with session.lock:
         if results and results[0].boxes and results[0].boxes.id is not None:
@@ -243,17 +282,23 @@ def _process_frame_with_model(
             for box, tid, c in zip(boxes, track_ids, confs):
                 active_people += 1
                 x1, y1 = max(0, int(box[0])), max(0, int(box[1]))
-                x2, y2 = min(frame.shape[1], int(box[2])), min(frame.shape[0], int(box[3]))
+                x2, y2 = min(fw, int(box[2])), min(fh, int(box[3]))
 
-                person_crop = frame[y1:y2, x1:x2]
                 face_name = face_id_str = None
                 face_conf = 0.0
 
                 existing = session.classifier.get(int(tid))
                 already_known = existing is not None and existing.face_name is not None
-                should_check = check_face_every_frame or not already_known or (frame_idx % 2 == 0)
+                # Run YuNet+SFace on first sighting or every 3rd frame if unknown; re-verify known staff every 12th frame
+                should_check = (
+                    check_face_every_frame
+                    or existing is None
+                    or (not already_known and frame_idx % 3 == 0)
+                    or (already_known and frame_idx % 12 == 0)
+                )
 
-                if should_check:
+                if should_check and (x2 - x1) >= 28 and (y2 - y1) >= 40:
+                    person_crop = frame[y1:y2, x1:x2]
                     name, pid, fconf = face_id.recognize_face_in_crop(person_crop, track_id=int(tid))
                     if name is not None and fconf >= 70.0:
                         face_name = name
@@ -268,19 +313,22 @@ def _process_frame_with_model(
                 )
 
                 colour = person.box_color
-                cv2.rectangle(frame, (x1, y1), (x2, y2), colour, 2)
+                color_hex = f"#{colour[2]:02x}{colour[1]:02x}{colour[0]:02x}"
                 label = person.display_label
-                (tw, th), _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.55, 2)
-                cv2.rectangle(frame, (x1, max(0, y1 - th - 12)), (x1 + tw + 10, y1), colour, -1)
-                cv2.putText(
-                    frame,
-                    label,
-                    (x1 + 5, max(th + 4, y1 - 6)),
-                    cv2.FONT_HERSHEY_SIMPLEX,
-                    0.55,
-                    (0, 0, 0),
-                    2,
-                )
+
+                if draw_frame:
+                    cv2.rectangle(frame, (x1, y1), (x2, y2), colour, 2)
+                    (tw, th), _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.55, 2)
+                    cv2.rectangle(frame, (x1, max(0, y1 - th - 12)), (x1 + tw + 10, y1), colour, -1)
+                    cv2.putText(
+                        frame,
+                        label,
+                        (x1 + 5, max(th + 4, y1 - 6)),
+                        cv2.FONT_HERSHEY_SIMPLEX,
+                        0.55,
+                        (0, 0, 0),
+                        2,
+                    )
 
                 detections.append(
                     {
@@ -288,6 +336,9 @@ def _process_frame_with_model(
                         "label": label,
                         "role": person.role,
                         "category": person.category,
+                        "is_worker": person.is_worker,
+                        "color_hex": color_hex,
+                        "badge_text": person.badge_text,
                         "confidence": round(float(c), 3),
                         "face_name": person.face_name,
                         "face_id": person.face_id,
@@ -323,16 +374,18 @@ def _process_frame_with_model(
 
         counts = session.classifier.active_counts()
 
-    # HUD Overlay matching the model pipeline
-    cv2.rectangle(frame, (0, 0), (frame.shape[1], 46), (15, 15, 25), -1)
-    hud_text = (
-        f"{hud_prefix}  |  People: {active_people}  |  "
-        f"Staff: {len(detected_staff)}  |  Frame: #{frame_idx}"
-    )
-    cv2.putText(frame, hud_text, (15, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (230, 230, 255), 2)
+    if draw_frame:
+        cv2.rectangle(frame, (0, 0), (fw, 46), (15, 15, 25), -1)
+        hud_text = (
+            f"{hud_prefix}  |  People: {active_people}  |  "
+            f"Staff: {len(detected_staff)}  |  Frame: #{frame_idx}"
+        )
+        cv2.putText(frame, hud_text, (15, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (230, 230, 255), 2)
 
     elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
     return frame, {
+        "frame_w": fw,
+        "frame_h": fh,
         "active_people": active_people,
         "detected_staff": detected_staff,
         "detections": detections,
@@ -345,9 +398,16 @@ def _process_frame_with_model(
 # ---------------------------------------------------------------------------
 # FastAPI App
 # ---------------------------------------------------------------------------
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    threading.Thread(target=_warmup_ai_components, daemon=True).start()
+    yield
+
+
 app = FastAPI(
     title="Elara — Privacy Intelligence System API",
     description="Unified API integrating the Elara UI with the unmodified Privacy-Intelligence-System model and SQLite store.",
+    lifespan=lifespan,
 )
 
 app.add_middleware(
@@ -697,7 +757,7 @@ def reset_session(session_id: str = Form("webcam"), _user: dict = Depends(requir
 
 
 @app.post("/api/elara/infer-frame")
-async def infer_frame(
+def infer_frame(
     file: UploadFile = File(...),
     session_id: str = Form("webcam"),
     conf: float = Form(0.35),
@@ -707,11 +767,14 @@ async def infer_frame(
     single_image: bool = Form(False),
     _user: dict = Depends(require_auth),
 ):
-    raw_bytes = await file.read()
+    raw_bytes = file.file.read()
     arr = np.frombuffer(raw_bytes, dtype=np.uint8)
     frame = cv2.imdecode(arr, cv2.IMREAD_COLOR)
     if frame is None:
         raise HTTPException(status_code=400, detail="Could not decode image frame")
+
+    if not single_image:
+        frame = _resize_for_stream(frame)
 
     model, face_id = get_ai_components(model_name)
     session = get_session(session_id)
@@ -728,9 +791,11 @@ async def infer_frame(
         hud_prefix="Elara Snapshot" if single_image else "Elara Live Vision",
         log_events=bool(log_events),
         check_face_every_frame=bool(single_image),
+        draw_frame=True,
+        imgsz=640 if single_image else _STREAM_IMGSZ,
     )
 
-    ok, enc = cv2.imencode(".jpg", annotated, [int(cv2.IMWRITE_JPEG_QUALITY), 86])
+    ok, enc = cv2.imencode(".jpg", annotated, [int(cv2.IMWRITE_JPEG_QUALITY), 82])
     if not ok:
         raise HTTPException(status_code=500, detail="Failed to encode output frame")
 
@@ -740,6 +805,73 @@ async def infer_frame(
         **telemetry,
         "model_name": model_name,
     }
+
+
+@app.websocket("/api/elara/ws/webcam")
+async def ws_webcam_inference(websocket: WebSocket):
+    user = _verify_session(websocket.cookies.get(SESSION_COOKIE_NAME))
+    if not user:
+        await websocket.close(code=4401)
+        return
+
+    await websocket.accept()
+    conf = float(websocket.query_params.get("conf", "0.35"))
+    model_name = websocket.query_params.get("model_name", "yolo26n.pt")
+    session_id = f"ws_{uuid.uuid4().hex[:8]}"
+    session = get_session(session_id)
+    frame_idx = 0
+
+    def _run_ws_frame(raw_bytes: bytes, cur_conf: float, cur_model: str, cur_idx: int) -> Optional[dict]:
+        arr = np.frombuffer(raw_bytes, dtype=np.uint8)
+        frame = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+        if frame is None:
+            return None
+        model, face_id = get_ai_components(cur_model)
+        _, telemetry = _process_frame_with_model(
+            frame=frame,
+            model=model,
+            face_id=face_id,
+            session=session,
+            conf=cur_conf,
+            frame_idx=cur_idx,
+            hud_prefix="Elara Live Webcam",
+            log_events=True,
+            check_face_every_frame=False,
+            draw_frame=False,
+            imgsz=_STREAM_IMGSZ,
+        )
+        return telemetry
+
+    try:
+        while True:
+            msg = await websocket.receive()
+            if msg.get("type") == "websocket.disconnect":
+                break
+            if "text" in msg and msg["text"]:
+                try:
+                    cfg = json.loads(msg["text"])
+                    if "conf" in cfg:
+                        conf = float(cfg["conf"])
+                    if "model_name" in cfg:
+                        model_name = str(cfg["model_name"])
+                    if cfg.get("reset"):
+                        session.reset()
+                        frame_idx = 0
+                except Exception:
+                    pass
+                continue
+            raw_bytes = msg.get("bytes")
+            if not raw_bytes:
+                continue
+            frame_idx += 1
+            telemetry = await asyncio.to_thread(_run_ws_frame, raw_bytes, conf, model_name, frame_idx)
+            if telemetry is not None:
+                await websocket.send_json(telemetry)
+    except WebSocketDisconnect:
+        pass
+    finally:
+        with _sessions_lock:
+            _sessions.pop(session_id, None)
 
 
 @app.post("/api/elara/video/upload")
@@ -802,6 +934,7 @@ def stream_uploaded_video(
                         continue
                     break
                 frame_idx += 1
+                frame = _resize_for_stream(frame)
                 annotated, telemetry = _process_frame_with_model(
                     frame=frame,
                     model=model,
@@ -813,13 +946,13 @@ def stream_uploaded_video(
                     log_events=True,
                 )
                 _stream_telemetry[safe_id] = {**telemetry, "running": True}
-                ok, jpg = cv2.imencode(".jpg", annotated, [int(cv2.IMWRITE_JPEG_QUALITY), 84])
+                ok, jpg = cv2.imencode(".jpg", annotated, [int(cv2.IMWRITE_JPEG_QUALITY), 75])
                 if ok:
                     yield (
                         b"--frame\r\n"
                         b"Content-Type: image/jpeg\r\n\r\n" + jpg.tobytes() + b"\r\n"
                     )
-                time.sleep(0.025)
+                time.sleep(0.001)
         finally:
             cap.release()
             _stream_flags[safe_id] = False
@@ -873,6 +1006,7 @@ def stream_server_webcam(
                 if not ret or frame is None:
                     break
                 frame_idx += 1
+                frame = _resize_for_stream(frame)
                 annotated, telemetry = _process_frame_with_model(
                     frame=frame,
                     model=model,
@@ -884,13 +1018,13 @@ def stream_server_webcam(
                     log_events=True,
                 )
                 _stream_telemetry[stream_id] = {**telemetry, "running": True}
-                ok, jpg = cv2.imencode(".jpg", annotated, [int(cv2.IMWRITE_JPEG_QUALITY), 84])
+                ok, jpg = cv2.imencode(".jpg", annotated, [int(cv2.IMWRITE_JPEG_QUALITY), 75])
                 if ok:
                     yield (
                         b"--frame\r\n"
                         b"Content-Type: image/jpeg\r\n\r\n" + jpg.tobytes() + b"\r\n"
                     )
-                time.sleep(0.02)
+                time.sleep(0.001)
         finally:
             cap.release()
             _stream_flags[stream_id] = False

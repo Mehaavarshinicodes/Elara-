@@ -45,8 +45,8 @@ function ElaraShell() {
 
   return (
     <div className="relative min-h-screen bg-[#FAFAF8] text-[#111827]" data-active-page={activePage}>
-      {/* Persistent 3D Retail Supermarket Scene on Home & Project; Workflow renders its own 3D Pipeline */}
-      {activePage !== 'workflow' && <PersistentStoreCanvas activePage={activePage} />}
+      {/* Persistent 3D Retail Supermarket Scene on Home only; Project has a clean blank background */}
+      {activePage === 'home' && <PersistentStoreCanvas activePage={activePage} />}
 
       <Navbar activePage={activePage} onNavigate={navigate} />
       <AuthModal />
