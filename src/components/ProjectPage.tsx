@@ -416,8 +416,8 @@ export function ProjectPage({ onBackHome }: ProjectPageProps) {
         if (ctx) {
           ctx.clearRect(0, 0, dispW, dispH);
           const data = latestTelemetryRef.current;
-          const srcW = data.frame_w || 384;
-          const srcH = data.frame_h || 216;
+          const srcW = data.frame_w || 640;
+          const srcH = data.frame_h || 360;
           const scale = Math.min(dispW / srcW, dispH / srcH);
           const offsetX = (dispW - srcW * scale) / 2;
           const offsetY = (dispH - srcH * scale) / 2;
@@ -514,7 +514,7 @@ export function ProjectPage({ onBackHome }: ProjectPageProps) {
         }
         const vw = vid.videoWidth || 640;
         const vh = vid.videoHeight || 360;
-        const targetW = Math.min(384, vw);
+        const targetW = Math.min(640, vw);
         const targetH = Math.max(1, Math.round((vh * targetW) / vw));
         if (canvas.width !== targetW || canvas.height !== targetH) {
           canvas.width = targetW;
@@ -531,7 +531,7 @@ export function ProjectPage({ onBackHome }: ProjectPageProps) {
             ws.send(blob);
           },
           'image/jpeg',
-          0.62,
+          0.85,
         );
       };
 

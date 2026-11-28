@@ -293,11 +293,12 @@ def _process_frame_with_model(
 
                 existing = session.classifier.get(int(tid))
                 already_known = existing is not None and existing.face_name is not None
-                # Run YuNet+SFace on first sighting or every 5th frame if unknown; re-verify known staff every 30th frame
+                # Check unknown tracks every frame for first 8 frames, then every 2nd frame (matches dashboard/app.py);
+                # once a staff member is identified, re-verify every 30th frame to keep FPS high.
                 should_check = (
                     check_face_every_frame
                     or existing is None
-                    or (not already_known and frame_idx % 5 == 0)
+                    or (not already_known and (existing.frames_seen <= 8 or frame_idx % 2 == 0))
                     or (already_known and frame_idx % 30 == 0)
                 )
 
