@@ -1,0 +1,904 @@
+"""
+elara_server.py
+===============
+Thin FastAPI integration server for Elara.
+Mounts the unmodified Privacy-Intelligence-System backend (`app/*`) and runs
+the unmodified computer vision pipeline (`pipeline/*`, `models/*`, `known_people/*`)
+while exposing live inference, video streaming, staff directory, and event endpoints
+for the Elara web frontend.
+"""
+
+import base64
+import csv
+import hashlib
+import hmac
+import io
+import json
+import os
+import secrets
+import sqlite3
+import sys
+import threading
+import time
+import uuid
+from typing import Dict, List, Optional
+
+import cv2
+import numpy as np
+from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request, UploadFile
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
+from google.auth.transport import requests as google_requests
+from google.oauth2 import id_token as google_id_token
+from pydantic import BaseModel
+
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+PROJECT_ROOT = os.path.dirname(BASE_DIR)
+os.chdir(BASE_DIR)
+if BASE_DIR not in sys.path:
+    sys.path.insert(0, BASE_DIR)
+PIPELINE_DIR = os.path.join(BASE_DIR, "pipeline")
+if PIPELINE_DIR not in sys.path:
+    sys.path.insert(0, PIPELINE_DIR)
+
+
+def _load_dotenv_file(path: str) -> None:
+    """Load key=value pairs from an optional .env file into os.environ if unset."""
+    if not os.path.exists(path):
+        return
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            for raw_line in f:
+                line = raw_line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                key, val = line.split("=", 1)
+                key = key.strip()
+                val = val.strip().strip('"').strip("'")
+                if key and key not in os.environ:
+                    os.environ[key] = val
+    except Exception:
+        pass
+
+
+_load_dotenv_file(os.path.join(PROJECT_ROOT, ".env"))
+_load_dotenv_file(os.path.join(BASE_DIR, ".env"))
+
+
+def _get_google_client_id() -> str:
+    return (
+        os.environ.get("GOOGLE_CLIENT_ID")
+        or os.environ.get("VITE_GOOGLE_CLIENT_ID")
+        or ""
+    ).strip()
+
+
+def _get_session_secret() -> bytes:
+    env_secret = os.environ.get("ELARA_SESSION_SECRET", "").strip()
+    if env_secret:
+        return env_secret.encode("utf-8")
+    secret_file = os.path.join(BASE_DIR, ".session_secret")
+    if os.path.exists(secret_file):
+        with open(secret_file, "r", encoding="utf-8") as f:
+            stored = f.read().strip()
+            if stored:
+                return stored.encode("utf-8")
+    generated = secrets.token_urlsafe(48)
+    with open(secret_file, "w", encoding="utf-8") as f:
+        f.write(generated)
+    return generated.encode("utf-8")
+
+
+SESSION_SECRET = _get_session_secret()
+SESSION_COOKIE_NAME = "elara_session"
+SESSION_TTL_SECONDS = 60 * 60 * 24 * 7  # 7 days
+
+from ultralytics import YOLO  # noqa: E402
+from app.main import app as core_app  # noqa: E402
+from app.anomaly import detect_anomaly  # noqa: E402
+from app.crowding import check_crowding  # noqa: E402
+from app.kpi import generate_kpis  # noqa: E402
+from app.pos import get_pos_metrics  # noqa: E402
+from pipeline.face_recognizer import FaceIdentifier  # noqa: E402
+from pipeline.person_classifier import PersonClassifier, ROLE_STYLES  # noqa: E402
+
+DB_PATH = os.path.join(BASE_DIR, "store.db")
+UPLOAD_DIR = os.path.join(BASE_DIR, "uploads")
+os.makedirs(UPLOAD_DIR, exist_ok=True)
+
+
+def _ensure_events_schema() -> None:
+    """Ensure SQLite events table includes the optional `role` column used by the pipeline."""
+    conn = sqlite3.connect(DB_PATH)
+    cursor = conn.cursor()
+    cursor.execute(
+        """
+        CREATE TABLE IF NOT EXISTS events (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            event_type TEXT,
+            person_id TEXT,
+            zone TEXT,
+            role TEXT DEFAULT 'customer',
+            timestamp DATETIME DEFAULT CURRENT_TIMESTAMP
+        )
+        """
+    )
+    cursor.execute("PRAGMA table_info(events)")
+    columns = {row[1] for row in cursor.fetchall()}
+    if "role" not in columns:
+        cursor.execute("ALTER TABLE events ADD COLUMN role TEXT DEFAULT 'customer'")
+    conn.commit()
+    conn.close()
+
+
+_ensure_events_schema()
+
+
+def log_event_to_db(event_type: str, person_id: str, role: str = "customer", zone: str = "store") -> None:
+    """Persist a detection event into store.db using the same schema as the model pipeline."""
+    try:
+        conn = sqlite3.connect(DB_PATH)
+        cursor = conn.cursor()
+        cursor.execute(
+            "INSERT INTO events (event_type, person_id, zone, role, timestamp) "
+            "VALUES (?, ?, ?, ?, datetime('now'))",
+            (event_type, person_id, zone, role),
+        )
+        conn.commit()
+        conn.close()
+    except Exception:
+        pass
+
+
+# ---------------------------------------------------------------------------
+# Lazy-loaded AI Pipeline State (Thread-Safe)
+# ---------------------------------------------------------------------------
+_model_lock = threading.Lock()
+_yolo_models: Dict[str, YOLO] = {}
+_face_identifier: Optional[FaceIdentifier] = None
+
+
+def get_ai_components(model_name: str = "yolo26n.pt"):
+    global _face_identifier
+    safe_name = os.path.basename(model_name)
+    if safe_name not in ("yolo26n.pt", "yolo26s.pt"):
+        safe_name = "yolo26n.pt"
+
+    with _model_lock:
+        if safe_name not in _yolo_models:
+            _yolo_models[safe_name] = YOLO(safe_name)
+        if _face_identifier is None:
+            _face_identifier = FaceIdentifier(
+                yunet_model=os.path.join(BASE_DIR, "models", "face_detection_yunet_2023mar.onnx"),
+                sface_model=os.path.join(BASE_DIR, "models", "face_recognition_sface_2021dec.onnx"),
+                known_dir=os.path.join(BASE_DIR, "known_people"),
+            )
+        return _yolo_models[safe_name], _face_identifier
+
+
+class PipelineSession:
+    def __init__(self, session_id: str):
+        self.session_id = session_id
+        self.classifier = PersonClassifier()
+        self.logged_identities: set[str] = set()
+        self.frame_idx = 0
+        self.lock = threading.Lock()
+
+    def reset(self) -> None:
+        with self.lock:
+            self.classifier = PersonClassifier()
+            self.logged_identities.clear()
+            self.frame_idx = 0
+
+
+_sessions: Dict[str, PipelineSession] = {}
+_sessions_lock = threading.Lock()
+
+
+def get_session(session_id: str) -> PipelineSession:
+    with _sessions_lock:
+        if session_id not in _sessions:
+            _sessions[session_id] = PipelineSession(session_id)
+        return _sessions[session_id]
+
+
+# Active MJPEG stream state
+_stream_flags: Dict[str, bool] = {}
+_stream_telemetry: Dict[str, dict] = {}
+
+
+def _process_frame_with_model(
+    frame: np.ndarray,
+    model: YOLO,
+    face_id: FaceIdentifier,
+    session: PipelineSession,
+    conf: float,
+    frame_idx: int,
+    hud_prefix: str = "Elara Live Vision",
+    log_events: bool = True,
+    check_face_every_frame: bool = False,
+):
+    """Run exact YOLO + ByteTrack + YuNet/SFace FaceIdentifier + PersonClassifier pipeline."""
+    t0 = time.perf_counter()
+
+    results = model.track(
+        frame,
+        persist=True,
+        tracker="bytetrack.yaml",
+        classes=[0],
+        conf=conf,
+        verbose=False,
+    )
+
+    active_people = 0
+    detected_staff = []
+    detections = []
+
+    with session.lock:
+        if results and results[0].boxes and results[0].boxes.id is not None:
+            boxes = results[0].boxes.xyxy.cpu().numpy().astype(int)
+            track_ids = results[0].boxes.id.cpu().numpy().astype(int)
+            confs = results[0].boxes.conf.cpu().numpy()
+
+            for box, tid, c in zip(boxes, track_ids, confs):
+                active_people += 1
+                x1, y1 = max(0, int(box[0])), max(0, int(box[1]))
+                x2, y2 = min(frame.shape[1], int(box[2])), min(frame.shape[0], int(box[3]))
+
+                person_crop = frame[y1:y2, x1:x2]
+                face_name = face_id_str = None
+                face_conf = 0.0
+
+                existing = session.classifier.get(int(tid))
+                already_known = existing is not None and existing.face_name is not None
+                should_check = check_face_every_frame or not already_known or (frame_idx % 2 == 0)
+
+                if should_check:
+                    name, pid, fconf = face_id.recognize_face_in_crop(person_crop, track_id=int(tid))
+                    if name is not None and fconf >= 70.0:
+                        face_name = name
+                        face_id_str = pid
+                        face_conf = float(fconf)
+
+                person = session.classifier.update(
+                    track_id=int(tid),
+                    face_name=face_name,
+                    face_id=face_id_str,
+                    face_confidence=face_conf,
+                )
+
+                colour = person.box_color
+                cv2.rectangle(frame, (x1, y1), (x2, y2), colour, 2)
+                label = person.display_label
+                (tw, th), _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.55, 2)
+                cv2.rectangle(frame, (x1, max(0, y1 - th - 12)), (x1 + tw + 10, y1), colour, -1)
+                cv2.putText(
+                    frame,
+                    label,
+                    (x1 + 5, max(th + 4, y1 - 6)),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.55,
+                    (0, 0, 0),
+                    2,
+                )
+
+                detections.append(
+                    {
+                        "track_id": int(tid),
+                        "label": label,
+                        "role": person.role,
+                        "category": person.category,
+                        "confidence": round(float(c), 3),
+                        "face_name": person.face_name,
+                        "face_id": person.face_id,
+                        "face_confidence": round(float(person.face_confidence), 1),
+                        "box": [x1, y1, x2, y2],
+                    }
+                )
+
+                if person.is_worker and person.face_name:
+                    detected_staff.append(
+                        {
+                            "name": person.face_name,
+                            "id": person.face_id,
+                            "category": person.category,
+                            "conf": round(float(person.face_confidence), 1),
+                            "emoji": person.emoji,
+                        }
+                    )
+                    if log_events:
+                        log_key = f"{tid}_{person.face_name}"
+                        if log_key not in session.logged_identities:
+                            session.logged_identities.add(log_key)
+                            log_event_to_db(
+                                "entry",
+                                f"{person.face_name} ({person.face_id}) [{person.category}]",
+                                role=person.category.lower(),
+                            )
+                elif person.frames_seen >= 6 and log_events:
+                    log_key = f"{tid}_customer"
+                    if log_key not in session.logged_identities:
+                        session.logged_identities.add(log_key)
+                        log_event_to_db("entry", f"Customer #{tid}", role="customer")
+
+        counts = session.classifier.active_counts()
+
+    # HUD Overlay matching the model pipeline
+    cv2.rectangle(frame, (0, 0), (frame.shape[1], 46), (15, 15, 25), -1)
+    hud_text = (
+        f"{hud_prefix}  |  People: {active_people}  |  "
+        f"Staff: {len(detected_staff)}  |  Frame: #{frame_idx}"
+    )
+    cv2.putText(frame, hud_text, (15, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (230, 230, 255), 2)
+
+    elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+    return frame, {
+        "active_people": active_people,
+        "detected_staff": detected_staff,
+        "detections": detections,
+        "counts": counts,
+        "frame_idx": frame_idx,
+        "inference_ms": elapsed_ms,
+    }
+
+
+# ---------------------------------------------------------------------------
+# FastAPI App
+# ---------------------------------------------------------------------------
+app = FastAPI(
+    title="Elara — Privacy Intelligence System API",
+    description="Unified API integrating the Elara UI with the unmodified Privacy-Intelligence-System model and SQLite store.",
+)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+# ---------------------------------------------------------------------------
+# Google Sign-In & Signed Session Cookie Helpers
+# ---------------------------------------------------------------------------
+class GoogleAuthRequest(BaseModel):
+    credential: str
+
+
+def _b64url_encode(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
+
+
+def _b64url_decode(text: str) -> bytes:
+    padding = "=" * ((4 - len(text) % 4) % 4)
+    return base64.urlsafe_b64decode(text + padding)
+
+
+def _sign_session(payload: dict) -> str:
+    raw = json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    body = _b64url_encode(raw)
+    sig = hmac.new(SESSION_SECRET, body.encode("ascii"), hashlib.sha256).digest()
+    return f"{body}.{_b64url_encode(sig)}"
+
+
+def _verify_session(token: Optional[str]) -> Optional[dict]:
+    if not token or "." not in token:
+        return None
+    try:
+        body, sig_b64 = token.split(".", 1)
+        expected_sig = hmac.new(SESSION_SECRET, body.encode("ascii"), hashlib.sha256).digest()
+        actual_sig = _b64url_decode(sig_b64)
+        if not hmac.compare_digest(expected_sig, actual_sig):
+            return None
+        payload = json.loads(_b64url_decode(body).decode("utf-8"))
+        if int(payload.get("exp", 0)) < int(time.time()):
+            return None
+        return payload
+    except Exception:
+        return None
+
+
+def get_current_user(request: Request) -> Optional[dict]:
+    return _verify_session(request.cookies.get(SESSION_COOKIE_NAME))
+
+
+def require_auth(request: Request) -> dict:
+    user = get_current_user(request)
+    if not user:
+        raise HTTPException(status_code=401, detail="Google authentication required")
+    return user
+
+
+@app.get("/api/auth/config")
+def auth_config():
+    client_id = _get_google_client_id()
+    return {
+        "google_client_id": client_id,
+        "configured": bool(client_id),
+    }
+
+
+@app.get("/api/auth/me")
+def auth_me(request: Request):
+    user = get_current_user(request)
+    if not user:
+        return {"authenticated": False, "user": None}
+    return {
+        "authenticated": True,
+        "user": {
+            "sub": user.get("sub"),
+            "email": user.get("email"),
+            "name": user.get("name"),
+            "picture": user.get("picture"),
+        },
+    }
+
+
+@app.post("/api/auth/google")
+def auth_google(body: GoogleAuthRequest):
+    client_id = _get_google_client_id()
+    if not client_id:
+        raise HTTPException(
+            status_code=503,
+            detail="GOOGLE_CLIENT_ID is not configured on the Elara backend.",
+        )
+
+    try:
+        idinfo = google_id_token.verify_oauth2_token(
+            body.credential,
+            google_requests.Request(),
+            client_id,
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=401, detail=f"Invalid Google credential: {exc}") from exc
+
+    if idinfo.get("iss") not in ("accounts.google.com", "https://accounts.google.com"):
+        raise HTTPException(status_code=401, detail="Invalid Google token issuer")
+    if not idinfo.get("email_verified"):
+        raise HTTPException(status_code=401, detail="Google account email is not verified")
+
+    user = {
+        "sub": idinfo["sub"],
+        "email": idinfo["email"],
+        "name": idinfo.get("name") or idinfo["email"],
+        "picture": idinfo.get("picture") or "",
+    }
+    session_token = _sign_session({**user, "exp": int(time.time()) + SESSION_TTL_SECONDS})
+
+    response = JSONResponse({"authenticated": True, "user": user})
+    response.set_cookie(
+        key=SESSION_COOKIE_NAME,
+        value=session_token,
+        httponly=True,
+        samesite="lax",
+        max_age=SESSION_TTL_SECONDS,
+        path="/",
+    )
+    return response
+
+
+@app.post("/api/auth/logout")
+def auth_logout():
+    response = JSONResponse({"authenticated": False, "user": None})
+    response.delete_cookie(key=SESSION_COOKIE_NAME, path="/")
+    return response
+
+
+@app.get("/api/elara/status")
+def elara_status(_user: dict = Depends(require_auth)):
+    known_dir = os.path.join(BASE_DIR, "known_people")
+    known_files = (
+        [f for f in os.listdir(known_dir) if f.lower().endswith((".jpg", ".jpeg", ".png", ".webp"))]
+        if os.path.exists(known_dir)
+        else []
+    )
+    sample_dir = os.path.join(BASE_DIR, "sample_data")
+    sample_videos = (
+        [f for f in os.listdir(sample_dir) if f.lower().endswith((".mp4", ".mov", ".avi", ".mkv"))]
+        if os.path.exists(sample_dir)
+        else []
+    )
+    return {
+        "status": "online",
+        "product": "Elara",
+        "loaded_models": list(_yolo_models.keys()),
+        "available_models": ["yolo26n.pt", "yolo26s.pt"],
+        "known_staff_count": len(known_files),
+        "sample_videos": sample_videos,
+        "face_engine_ready": _face_identifier is not None,
+    }
+
+
+@app.get("/api/elara/dashboard-metrics")
+def dashboard_metrics(_user: dict = Depends(require_auth)):
+    conn = sqlite3.connect(DB_PATH)
+    cursor = conn.cursor()
+    cursor.execute("SELECT COUNT(*) FROM events")
+    total_events = cursor.fetchone()[0]
+    cursor.execute("SELECT COUNT(*) FROM events WHERE event_type='entry'")
+    entries = cursor.fetchone()[0]
+    cursor.execute("SELECT COUNT(*) FROM events WHERE event_type='exit'")
+    exits = cursor.fetchone()[0]
+
+    cursor.execute("SELECT timestamp, event_type FROM events ORDER BY id DESC LIMIT 50")
+    raw_timeline = cursor.fetchall()
+    conn.close()
+
+    active_visitors = max(0, entries - exits)
+
+    try:
+        crowding = check_crowding()
+    except Exception:
+        crowding = {"current_people": active_visitors, "crowding_alert": active_visitors > 15}
+
+    try:
+        anomaly = detect_anomaly()
+    except Exception:
+        anomaly = {"anomaly": False, "reason": "Normal activity"}
+
+    try:
+        kpis = generate_kpis()
+    except Exception:
+        kpis = {}
+
+    try:
+        pos = get_pos_metrics()
+    except Exception:
+        pos = {"transactions": 0, "revenue": 0, "avg_basket_value": 0}
+
+    # Aggregate timeline buckets for charts
+    buckets: Dict[str, Dict[str, int]] = {}
+    for ts, etype in reversed(raw_timeline):
+        label = str(ts)[11:16] if ts and len(str(ts)) >= 16 else str(ts or "now")
+        if label not in buckets:
+            buckets[label] = {"time": label, "entry": 0, "exit": 0, "other": 0}
+        if etype == "entry":
+            buckets[label]["entry"] += 1
+        elif etype == "exit":
+            buckets[label]["exit"] += 1
+        else:
+            buckets[label]["other"] += 1
+
+    return {
+        "source": "FastAPI + SQLite",
+        "backend_online": True,
+        "total_events": total_events,
+        "entries": entries,
+        "exits": exits,
+        "visitors": crowding.get("current_people", active_visitors),
+        "crowding_alert": crowding.get("crowding_alert", False),
+        "anomaly": anomaly.get("anomaly", False),
+        "anomaly_reason": anomaly.get("reason", "Normal activity"),
+        "funnel": {
+            "entered": entries,
+            "active": active_visitors,
+            "exited": exits,
+        },
+        "kpis": kpis,
+        "pos": pos,
+        "timeline": list(buckets.values()),
+    }
+
+
+@app.get("/api/elara/staff")
+def get_staff_directory(_user: dict = Depends(require_auth)):
+    config_path = os.path.join(BASE_DIR, "models", "workers_config.json")
+    known_dir = os.path.join(BASE_DIR, "known_people")
+    descriptions = {
+        "Lakshana": "Technical Operations & Store Systems",
+        "Tejas": "Store Manager & Strategy Lead",
+        "Shirley": "Sales, Customer Engagement & POS Lead",
+        "Mehaa": "Inventory & Technical Support",
+        "Rithika": "Beauty Advisor & Sales Specialist",
+    }
+
+    workers_cfg = {}
+    if os.path.exists(config_path):
+        with open(config_path, "r", encoding="utf-8") as f:
+            workers_cfg = json.load(f)
+
+    files_by_name: Dict[str, str] = {}
+    if os.path.exists(known_dir):
+        for fname in os.listdir(known_dir):
+            if fname.lower().endswith((".jpg", ".jpeg", ".png", ".webp")):
+                stem = os.path.splitext(fname)[0]
+                name_part = stem.split("_", 1)[0].strip().capitalize()
+                files_by_name[name_part.lower()] = fname
+
+    staff_list = []
+    for name, meta in workers_cfg.items():
+        role = meta.get("category", "Worker")
+        emp_id = meta.get("id", "EMP-000")
+        style = ROLE_STYLES.get(role, ROLE_STYLES["Worker"])
+        bgr = style["color"]
+        hex_color = f"#{bgr[2]:02x}{bgr[1]:02x}{bgr[0]:02x}"
+        photo_file = files_by_name.get(name.lower())
+        staff_list.append(
+            {
+                "name": name,
+                "id": emp_id,
+                "role": role,
+                "emoji": style["emoji"],
+                "color": hex_color,
+                "description": descriptions.get(name, "Registered Store Personnel"),
+                "photo_url": f"/api/elara/staff/photo/{photo_file}" if photo_file else None,
+            }
+        )
+
+    return {"staff": staff_list}
+
+
+@app.get("/api/elara/staff/photo/{filename}")
+def get_staff_photo(filename: str, _user: dict = Depends(require_auth)):
+    safe_name = os.path.basename(filename)
+    path = os.path.join(BASE_DIR, "known_people", safe_name)
+    if not os.path.exists(path):
+        raise HTTPException(status_code=404, detail="Staff photo not found")
+    return FileResponse(path)
+
+
+@app.get("/api/elara/events")
+def get_events(
+    event_type: str = Query("All Events"),
+    role: str = Query("All Roles"),
+    limit: int = Query(200, ge=1, le=1000),
+    _user: dict = Depends(require_auth),
+):
+    conn = sqlite3.connect(DB_PATH)
+    conn.row_factory = sqlite3.Row
+    cursor = conn.cursor()
+
+    query = "SELECT id, event_type, person_id, zone, role, timestamp FROM events"
+    conditions = []
+    params: List[object] = []
+
+    if event_type and event_type != "All Events":
+        conditions.append("event_type = ?")
+        params.append(event_type)
+    if role and role != "All Roles":
+        conditions.append("role = ?")
+        params.append(role)
+
+    if conditions:
+        query += " WHERE " + " AND ".join(conditions)
+    query += " ORDER BY id DESC LIMIT ?"
+    params.append(limit)
+
+    rows = [dict(r) for r in cursor.execute(query, params).fetchall()]
+    conn.close()
+    return {"events": rows}
+
+
+@app.get("/api/elara/events/csv")
+def export_events_csv(
+    event_type: str = Query("All Events"),
+    role: str = Query("All Roles"),
+    _user: dict = Depends(require_auth),
+):
+    data = get_events(event_type=event_type, role=role, limit=1000)["events"]
+    buf = io.StringIO()
+    writer = csv.DictWriter(buf, fieldnames=["id", "event_type", "person_id", "zone", "role", "timestamp"])
+    writer.writeheader()
+    for row in data:
+        writer.writerow(row)
+    return Response(
+        content=buf.getvalue(),
+        media_type="text/csv",
+        headers={"Content-Disposition": 'attachment; filename="elara_store_events.csv"'},
+    )
+
+
+@app.post("/api/elara/reset-session")
+def reset_session(session_id: str = Form("webcam"), _user: dict = Depends(require_auth)):
+    session = get_session(session_id)
+    session.reset()
+    return {"status": "reset", "session_id": session_id}
+
+
+@app.post("/api/elara/infer-frame")
+async def infer_frame(
+    file: UploadFile = File(...),
+    session_id: str = Form("webcam"),
+    conf: float = Form(0.35),
+    model_name: str = Form("yolo26n.pt"),
+    frame_idx: int = Form(1),
+    log_events: bool = Form(True),
+    single_image: bool = Form(False),
+    _user: dict = Depends(require_auth),
+):
+    raw_bytes = await file.read()
+    arr = np.frombuffer(raw_bytes, dtype=np.uint8)
+    frame = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+    if frame is None:
+        raise HTTPException(status_code=400, detail="Could not decode image frame")
+
+    model, face_id = get_ai_components(model_name)
+    session = get_session(session_id)
+    if single_image:
+        session.reset()
+
+    annotated, telemetry = _process_frame_with_model(
+        frame=frame,
+        model=model,
+        face_id=face_id,
+        session=session,
+        conf=float(conf),
+        frame_idx=int(frame_idx),
+        hud_prefix="Elara Snapshot" if single_image else "Elara Live Vision",
+        log_events=bool(log_events),
+        check_face_every_frame=bool(single_image),
+    )
+
+    ok, enc = cv2.imencode(".jpg", annotated, [int(cv2.IMWRITE_JPEG_QUALITY), 86])
+    if not ok:
+        raise HTTPException(status_code=500, detail="Failed to encode output frame")
+
+    b64 = base64.b64encode(enc.tobytes()).decode("ascii")
+    return {
+        "image_base64": f"data:image/jpeg;base64,{b64}",
+        **telemetry,
+        "model_name": model_name,
+    }
+
+
+@app.post("/api/elara/video/upload")
+async def upload_video(file: UploadFile = File(...), _user: dict = Depends(require_auth)):
+    ext = os.path.splitext(file.filename or "video.mp4")[1] or ".mp4"
+    video_id = uuid.uuid4().hex[:12]
+    save_path = os.path.join(UPLOAD_DIR, f"{video_id}{ext}")
+    content = await file.read()
+    with open(save_path, "wb") as f:
+        f.write(content)
+
+    cap = cv2.VideoCapture(save_path)
+    if not cap.isOpened():
+        os.remove(save_path)
+        raise HTTPException(status_code=400, detail="Unsupported or unreadable video file")
+    fps = float(cap.get(cv2.CAP_PROP_FPS) or 25.0)
+    total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+    width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 0)
+    height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0)
+    cap.release()
+
+    return {
+        "video_id": video_id,
+        "filename": file.filename,
+        "fps": round(fps, 2),
+        "total_frames": total_frames,
+        "width": width,
+        "height": height,
+    }
+
+
+@app.get("/api/elara/video/stream/{video_id}")
+def stream_uploaded_video(
+    video_id: str,
+    conf: float = Query(0.35),
+    model_name: str = Query("yolo26n.pt"),
+    loop: bool = Query(True),
+    _user: dict = Depends(require_auth),
+):
+    safe_id = os.path.basename(video_id)
+    matches = [f for f in os.listdir(UPLOAD_DIR) if f.startswith(safe_id)]
+    if not matches:
+        raise HTTPException(status_code=404, detail="Uploaded video not found")
+    video_path = os.path.join(UPLOAD_DIR, matches[0])
+
+    model, face_id = get_ai_components(model_name)
+    session = get_session(f"video_{safe_id}")
+    session.reset()
+    _stream_flags[safe_id] = True
+
+    def generate():
+        cap = cv2.VideoCapture(video_path)
+        frame_idx = 0
+        try:
+            while cap.isOpened() and _stream_flags.get(safe_id, False):
+                ret, frame = cap.read()
+                if not ret or frame is None:
+                    if loop:
+                        cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+                        continue
+                    break
+                frame_idx += 1
+                annotated, telemetry = _process_frame_with_model(
+                    frame=frame,
+                    model=model,
+                    face_id=face_id,
+                    session=session,
+                    conf=float(conf),
+                    frame_idx=frame_idx,
+                    hud_prefix="Elara CCTV Stream",
+                    log_events=True,
+                )
+                _stream_telemetry[safe_id] = {**telemetry, "running": True}
+                ok, jpg = cv2.imencode(".jpg", annotated, [int(cv2.IMWRITE_JPEG_QUALITY), 84])
+                if ok:
+                    yield (
+                        b"--frame\r\n"
+                        b"Content-Type: image/jpeg\r\n\r\n" + jpg.tobytes() + b"\r\n"
+                    )
+                time.sleep(0.025)
+        finally:
+            cap.release()
+            _stream_flags[safe_id] = False
+            prev = _stream_telemetry.get(safe_id, {})
+            _stream_telemetry[safe_id] = {**prev, "running": False}
+
+    return StreamingResponse(generate(), media_type="multipart/x-mixed-replace; boundary=frame")
+
+
+@app.get("/api/elara/video/telemetry/{stream_id}")
+def get_stream_telemetry(stream_id: str, _user: dict = Depends(require_auth)):
+    return _stream_telemetry.get(
+        os.path.basename(stream_id),
+        {"active_people": 0, "detected_staff": [], "frame_idx": 0, "running": False},
+    )
+
+
+@app.post("/api/elara/video/stop/{stream_id}")
+def stop_stream(stream_id: str, _user: dict = Depends(require_auth)):
+    safe_id = os.path.basename(stream_id)
+    _stream_flags[safe_id] = False
+    return {"status": "stopped", "stream_id": safe_id}
+
+
+@app.get("/api/elara/webcam/stream")
+def stream_server_webcam(
+    cam_index: int = Query(0),
+    conf: float = Query(0.35),
+    model_name: str = Query("yolo26n.pt"),
+    _user: dict = Depends(require_auth),
+):
+    stream_id = f"webcam_{cam_index}"
+    model, face_id = get_ai_components(model_name)
+    session = get_session(stream_id)
+    session.reset()
+    _stream_flags[stream_id] = True
+
+    def generate():
+        if sys.platform == "win32":
+            cap = cv2.VideoCapture(int(cam_index), cv2.CAP_DSHOW)
+            if not cap.isOpened() or not cap.read()[0]:
+                cap.release()
+                cap = cv2.VideoCapture(int(cam_index))
+        else:
+            cap = cv2.VideoCapture(int(cam_index))
+
+        frame_idx = 0
+        try:
+            while cap.isOpened() and _stream_flags.get(stream_id, False):
+                ret, frame = cap.read()
+                if not ret or frame is None:
+                    break
+                frame_idx += 1
+                annotated, telemetry = _process_frame_with_model(
+                    frame=frame,
+                    model=model,
+                    face_id=face_id,
+                    session=session,
+                    conf=float(conf),
+                    frame_idx=frame_idx,
+                    hud_prefix="Elara Live Webcam",
+                    log_events=True,
+                )
+                _stream_telemetry[stream_id] = {**telemetry, "running": True}
+                ok, jpg = cv2.imencode(".jpg", annotated, [int(cv2.IMWRITE_JPEG_QUALITY), 84])
+                if ok:
+                    yield (
+                        b"--frame\r\n"
+                        b"Content-Type: image/jpeg\r\n\r\n" + jpg.tobytes() + b"\r\n"
+                    )
+                time.sleep(0.02)
+        finally:
+            cap.release()
+            _stream_flags[stream_id] = False
+            prev = _stream_telemetry.get(stream_id, {})
+            _stream_telemetry[stream_id] = {**prev, "running": False}
+
+    return StreamingResponse(generate(), media_type="multipart/x-mixed-replace; boundary=frame")
+
+
+# Include all unmodified core Privacy-Intelligence-System routes (/metrics, /events, /crowding, etc.)
+app.include_router(core_app.router)

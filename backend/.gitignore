@@ -1,0 +1,26 @@
+# Python environments & cache
+venv/
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Secrets, runtime database & uploaded media
+.env
+.env.*
+.session_secret
+store.db
+uploads/
+runs/
+sample_data/*.mp4
+sample_data/*.avi
+sample_data/*.mov
+sample_data/*.mkv
+
+# Downloaded YOLO weights (auto-fetched on startup)
+*.pt
+
+# OS & logs
+.DS_Store
+Thumbs.db
+*.log

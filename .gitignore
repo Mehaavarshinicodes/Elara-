@@ -1,0 +1,25 @@
+# Dependencies & build output
+node_modules/
+dist/
+build/
+coverage/
+
+# Environment & secrets (contains GOOGLE_CLIENT_ID, etc.)
+.env
+.env.*
+!.env.example
+*.local
+
+# Logs & OS files
+*.log
+npm-debug.log*
+.DS_Store
+Thumbs.db
+.vscode/
+
+# Python cache & runtime artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
