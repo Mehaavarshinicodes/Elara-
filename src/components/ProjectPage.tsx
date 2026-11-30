@@ -92,6 +92,7 @@ interface DetectionBox {
 }
 
 interface StreamTelemetry {
+  seq?: number;
   frame_w?: number;
   frame_h?: number;
   active_people: number;
@@ -145,29 +146,12 @@ export function ProjectPage({ onBackHome }: ProjectPageProps) {
 
   const videoElemRef = useRef<HTMLVideoElement | null>(null);
   const captureCanvasRef = useRef<HTMLCanvasElement | null>(null);
-  const overlayCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const displayCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const mediaStreamRef = useRef<MediaStream | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
   const wcRunningRef = useRef(false);
-  const overlayRafRef = useRef(0);
-  const latestTelemetryRef = useRef<StreamTelemetry>({
-    active_people: 0,
-    detected_staff: [],
-    detections: [],
-    frame_idx: 0,
-  });
-  const trackRenderStateRef = useRef<
-    Map<
-      number,
-      {
-        cur: [number, number, number, number];
-        target: [number, number, number, number];
-        vel: [number, number, number, number];
-        lastUpdateMs: number;
-        det: DetectionBox;
-      }
-    >
-  >(new Map());
+  const seqCounterRef = useRef(0);
+  const pendingBitmapsRef = useRef<Map<number, ImageBitmap>>(new Map());
 
   // Video & Snapshot analysis state
   const [mediaKind, setMediaKind] = useState<'video' | 'image'>('video');
@@ -252,15 +236,25 @@ export function ProjectPage({ onBackHome }: ProjectPageProps) {
     }
   }, [activeTab, fetchEvents]);
 
+  const clearPendingBitmaps = useCallback((upToSeq?: number) => {
+    const map = pendingBitmapsRef.current;
+    for (const [seqKey, bmp] of map.entries()) {
+      if (upToSeq === undefined || seqKey <= upToSeq) {
+        try {
+          bmp.close();
+        } catch {
+          // ignore
+        }
+        map.delete(seqKey);
+      }
+    }
+  }, []);
+
   // Clean up webcam & video streams on unmount
   const stopWebcam = useCallback(async () => {
     wcRunningRef.current = false;
     setWcRunning(false);
-    if (overlayRafRef.current) {
-      cancelAnimationFrame(overlayRafRef.current);
-      overlayRafRef.current = 0;
-    }
-    trackRenderStateRef.current.clear();
+    clearPendingBitmaps();
     if (wsRef.current) {
       try {
         wsRef.current.close();
@@ -273,10 +267,10 @@ export function ProjectPage({ onBackHome }: ProjectPageProps) {
       mediaStreamRef.current.getTracks().forEach((t) => t.stop());
       mediaStreamRef.current = null;
     }
-    const overlay = overlayCanvasRef.current;
-    if (overlay) {
-      const ctx = overlay.getContext('2d');
-      ctx?.clearRect(0, 0, overlay.width, overlay.height);
+    const disp = displayCanvasRef.current;
+    if (disp) {
+      const ctx = disp.getContext('2d');
+      ctx?.clearRect(0, 0, disp.width, disp.height);
     }
     if (webcamMode === 'server') {
       try {
@@ -288,14 +282,12 @@ export function ProjectPage({ onBackHome }: ProjectPageProps) {
         // ignore
       }
     }
-  }, [camIndex, webcamMode]);
+  }, [camIndex, clearPendingBitmaps, webcamMode]);
 
   useEffect(() => {
     return () => {
       wcRunningRef.current = false;
-      if (overlayRafRef.current) {
-        cancelAnimationFrame(overlayRafRef.current);
-      }
+      clearPendingBitmaps();
       if (wsRef.current) {
         try {
           wsRef.current.close();
@@ -307,7 +299,7 @@ export function ProjectPage({ onBackHome }: ProjectPageProps) {
         mediaStreamRef.current.getTracks().forEach((t) => t.stop());
       }
     };
-  }, []);
+  }, [clearPendingBitmaps]);
 
   // Push live confidence/model updates to active WebSocket session
   useEffect(() => {
@@ -355,121 +347,87 @@ export function ProjectPage({ onBackHome }: ProjectPageProps) {
     return () => window.clearInterval(id);
   }, [videoStreaming, uploadedVideoId]);
 
-  const updateDetectionTargets = useCallback((data: StreamTelemetry) => {
-    latestTelemetryRef.current = data;
-    const now = performance.now();
-    const map = trackRenderStateRef.current;
-    const activeIds = new Set<number>();
-
-    for (const det of data.detections || []) {
-      activeIds.add(det.track_id);
-      const prev = map.get(det.track_id);
-      if (!prev) {
-        map.set(det.track_id, {
-          cur: [...det.box],
-          target: [...det.box],
-          vel: [0, 0, 0, 0],
-          lastUpdateMs: now,
-          det,
-        });
-      } else {
-        const dtSec = Math.max(0.016, Math.min(0.25, (now - prev.lastUpdateMs) / 1000));
-        const vel: [number, number, number, number] = [
-          (det.box[0] - prev.target[0]) / dtSec,
-          (det.box[1] - prev.target[1]) / dtSec,
-          (det.box[2] - prev.target[2]) / dtSec,
-          (det.box[3] - prev.target[3]) / dtSec,
-        ];
-        prev.target = [...det.box];
-        prev.vel = vel;
-        prev.lastUpdateMs = now;
-        prev.det = det;
-      }
-    }
-
-    for (const tid of map.keys()) {
-      if (!activeIds.has(tid)) {
-        map.delete(tid);
-      }
-    }
-  }, []);
-
-  const startOverlayRenderLoop = useCallback(() => {
-    if (overlayRafRef.current) cancelAnimationFrame(overlayRafRef.current);
-    let lastFrameMs = performance.now();
-
-    const renderTick = (now: number) => {
-      if (!wcRunningRef.current) return;
-      const dt = Math.min(0.05, Math.max(0.001, (now - lastFrameMs) / 1000));
-      lastFrameMs = now;
-
-      const overlay = overlayCanvasRef.current;
-      const vid = videoElemRef.current;
-      if (overlay && vid) {
-        const dispW = overlay.clientWidth || vid.clientWidth || 640;
-        const dispH = overlay.clientHeight || vid.clientHeight || 360;
-        if (overlay.width !== dispW || overlay.height !== dispH) {
-          overlay.width = dispW;
-          overlay.height = dispH;
-        }
-        const ctx = overlay.getContext('2d');
-        if (ctx) {
-          ctx.clearRect(0, 0, dispW, dispH);
-          const data = latestTelemetryRef.current;
-          const srcW = data.frame_w || 640;
-          const srcH = data.frame_h || 360;
-          const scale = Math.min(dispW / srcW, dispH / srcH);
-          const offsetX = (dispW - srcW * scale) / 2;
-          const offsetY = (dispH - srcH * scale) / 2;
-
-          // Top HUD strip matching model HUD
-          ctx.fillStyle = 'rgba(15, 15, 25, 0.82)';
-          ctx.fillRect(0, 0, dispW, 36);
-          ctx.fillStyle = '#E6E6FF';
-          ctx.font = '600 13px "Plus Jakarta Sans", Inter, sans-serif';
-          ctx.fillText(
-            `Elara Live Webcam  |  People: ${data.active_people}  |  Staff: ${(data.detected_staff || []).length}  |  Frame: #${data.frame_idx}`,
-            14,
-            23,
-          );
-
-          const alpha = 1 - Math.exp(-28 * dt);
-          for (const entry of trackRenderStateRef.current.values()) {
-            // Predict slightly ahead (~35ms) using track velocity, clamped so it never overshoots
-            const leadSec = Math.min(0.055, (now - entry.lastUpdateMs) / 1000);
-            for (let i = 0; i < 4; i++) {
-              const predicted = entry.target[i] + entry.vel[i] * leadSec * 0.65;
-              entry.cur[i] += (predicted - entry.cur[i]) * alpha;
-            }
-
-            const [bx1, by1, bx2, by2] = entry.cur;
-            const x = offsetX + bx1 * scale;
-            const y = offsetY + by1 * scale;
-            const w = Math.max(8, (bx2 - bx1) * scale);
-            const h = Math.max(8, (by2 - by1) * scale);
-            const det = entry.det;
-            const color = det.color_hex || '#FF8C00';
-
-            ctx.strokeStyle = color;
-            ctx.lineWidth = det.is_worker ? 3 : 2;
-            ctx.strokeRect(x, y, w, h);
-
-            ctx.font = '600 12px "DM Sans", sans-serif';
-            const tw = ctx.measureText(det.label).width + 10;
-            const lh = 22;
-            const ly = Math.max(36, y - lh);
-            ctx.fillStyle = color;
-            ctx.fillRect(x, ly, tw, lh);
-            ctx.fillStyle = '#000000';
-            ctx.fillText(det.label, x + 5, ly + 15);
+  const renderSynchronizedFrame = useCallback(
+    (bitmap: ImageBitmap | undefined, data: StreamTelemetry) => {
+      const canvas = displayCanvasRef.current;
+      if (!canvas) {
+        if (bitmap) {
+          try {
+            bitmap.close();
+          } catch {
+            // ignore
           }
         }
+        return;
       }
-      overlayRafRef.current = requestAnimationFrame(renderTick);
-    };
 
-    overlayRafRef.current = requestAnimationFrame(renderTick);
-  }, []);
+      const w = data.frame_w || bitmap?.width || 640;
+      const h = data.frame_h || bitmap?.height || 360;
+      if (canvas.width !== w || canvas.height !== h) {
+        canvas.width = w;
+        canvas.height = h;
+      }
+
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return;
+
+      if (bitmap) {
+        ctx.drawImage(bitmap, 0, 0, w, h);
+        try {
+          bitmap.close();
+        } catch {
+          // ignore
+        }
+      }
+
+      // Draw exact bounding boxes & labels corresponding to this exact frame seq
+      for (const det of data.detections || []) {
+        const [x1, y1, x2, y2] = det.box;
+        const bw = Math.max(8, x2 - x1);
+        const bh = Math.max(8, y2 - y1);
+        const color = det.color_hex || '#FF8C00';
+
+        ctx.strokeStyle = color;
+        ctx.lineWidth = det.is_worker ? 3 : 2;
+        ctx.strokeRect(x1, y1, bw, bh);
+
+        if (det.is_worker && det.badge_text) {
+          ctx.fillStyle = color;
+          ctx.beginPath();
+          ctx.arc(x2 - 12, y1 + 12, 10, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.fillStyle = '#000000';
+          ctx.font = '700 11px "DM Sans", sans-serif';
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'middle';
+          ctx.fillText(det.badge_text, x2 - 12, y1 + 12);
+          ctx.textAlign = 'left';
+          ctx.textBaseline = 'alphabetic';
+        }
+
+        ctx.font = '600 13px "DM Sans", sans-serif';
+        const tw = ctx.measureText(det.label).width + 12;
+        const lh = 22;
+        const ly = Math.max(38, y1 - lh);
+        ctx.fillStyle = color;
+        ctx.fillRect(x1, ly, tw, lh);
+        ctx.fillStyle = '#000000';
+        ctx.fillText(det.label, x1 + 6, ly + 15);
+      }
+
+      // Top HUD strip matching model HUD
+      ctx.fillStyle = 'rgba(15, 15, 25, 0.84)';
+      ctx.fillRect(0, 0, w, 38);
+      ctx.fillStyle = '#E6E6FF';
+      ctx.font = '600 13px "Plus Jakarta Sans", Inter, sans-serif';
+      ctx.fillText(
+        `Elara Live Webcam  |  People: ${data.active_people}  |  Staff: ${(data.detected_staff || []).length}  |  Frame: #${data.frame_idx}`,
+        14,
+        24,
+      );
+    },
+    [],
+  );
 
   const startWebcam = async () => {
     setWcError(null);
@@ -497,42 +455,74 @@ export function ProjectPage({ onBackHome }: ProjectPageProps) {
 
       wcRunningRef.current = true;
       setWcRunning(true);
-      trackRenderStateRef.current.clear();
-      startOverlayRenderLoop();
+      seqCounterRef.current = 0;
+      clearPendingBitmaps();
 
       let lastSentAt = performance.now();
       let lastUiSyncAt = 0;
       let fpsEma = 0;
+      let capturingOrInFlight = false;
 
-      const sendNextFrame = () => {
-        if (!wcRunningRef.current || ws.readyState !== WebSocket.OPEN) return;
+      const sendNextFrame = async () => {
+        if (!wcRunningRef.current || ws.readyState !== WebSocket.OPEN || capturingOrInFlight) return;
         const vid = videoElemRef.current;
         const canvas = captureCanvasRef.current;
         if (!vid || !canvas || vid.readyState < 2) {
           window.setTimeout(sendNextFrame, 20);
           return;
         }
-        const vw = vid.videoWidth || 640;
-        const vh = vid.videoHeight || 360;
-        const targetW = Math.min(640, vw);
-        const targetH = Math.max(1, Math.round((vh * targetW) / vw));
-        if (canvas.width !== targetW || canvas.height !== targetH) {
-          canvas.width = targetW;
-          canvas.height = targetH;
-        }
-        const ctx = canvas.getContext('2d');
-        if (!ctx) return;
-        ctx.drawImage(vid, 0, 0, targetW, targetH);
 
-        canvas.toBlob(
-          (blob) => {
-            if (!blob || !wcRunningRef.current || ws.readyState !== WebSocket.OPEN) return;
-            lastSentAt = performance.now();
-            ws.send(blob);
-          },
-          'image/jpeg',
-          0.85,
-        );
+        capturingOrInFlight = true;
+        try {
+          const vw = vid.videoWidth || 640;
+          const vh = vid.videoHeight || 360;
+          const targetW = Math.min(640, vw);
+          const targetH = Math.max(1, Math.round((vh * targetW) / vw));
+          if (canvas.width !== targetW || canvas.height !== targetH) {
+            canvas.width = targetW;
+            canvas.height = targetH;
+          }
+          const ctx = canvas.getContext('2d');
+          if (!ctx) {
+            capturingOrInFlight = false;
+            return;
+          }
+          ctx.drawImage(vid, 0, 0, targetW, targetH);
+
+          const [bitmap, blob] = await Promise.all([
+            createImageBitmap(canvas),
+            new Promise<Blob | null>((resolve) =>
+              canvas.toBlob((b) => resolve(b), 'image/jpeg', 0.8),
+            ),
+          ]);
+
+          if (!blob || !wcRunningRef.current || ws.readyState !== WebSocket.OPEN) {
+            try {
+              bitmap.close();
+            } catch {
+              // ignore
+            }
+            capturingOrInFlight = false;
+            return;
+          }
+
+          const seq = ++seqCounterRef.current;
+          // Bound pending bitmap buffer to avoid memory growth if frames drop
+          if (pendingBitmapsRef.current.size >= 4) {
+            clearPendingBitmaps(seq - 4);
+          }
+          pendingBitmapsRef.current.set(seq, bitmap);
+
+          const jpgBuf = await blob.arrayBuffer();
+          const packet = new Uint8Array(4 + jpgBuf.byteLength);
+          new DataView(packet.buffer).setUint32(0, seq, true);
+          packet.set(new Uint8Array(jpgBuf), 4);
+
+          lastSentAt = performance.now();
+          ws.send(packet);
+        } catch {
+          capturingOrInFlight = false;
+        }
       };
 
       ws.onopen = () => {
@@ -541,6 +531,7 @@ export function ProjectPage({ onBackHome }: ProjectPageProps) {
 
       ws.onmessage = (evt) => {
         if (!wcRunningRef.current) return;
+        capturingOrInFlight = false;
         try {
           const data: StreamTelemetry = JSON.parse(evt.data);
           const now = performance.now();
@@ -549,10 +540,17 @@ export function ProjectPage({ onBackHome }: ProjectPageProps) {
           fpsEma = fpsEma === 0 ? instFps : fpsEma * 0.75 + instFps * 0.25;
           const enriched = { ...data, fps: Math.round(fpsEma * 10) / 10 };
 
-          // Update 60 FPS canvas targets immediately without triggering full React re-render
-          updateDetectionTargets(enriched);
+          const seq = data.seq ?? 0;
+          const matchedBitmap = pendingBitmapsRef.current.get(seq);
+          if (matchedBitmap) {
+            pendingBitmapsRef.current.delete(seq);
+          }
+          if (seq > 0) {
+            clearPendingBitmaps(seq);
+          }
 
-          // Throttle React telemetry panel updates to ~5 Hz so video & overlay stay silky smooth
+          renderSynchronizedFrame(matchedBitmap, enriched);
+
           if (now - lastUiSyncAt > 180) {
             lastUiSyncAt = now;
             setWcTelemetry(enriched);
@@ -946,19 +944,15 @@ export function ProjectPage({ onBackHome }: ProjectPageProps) {
 
                   <video
                     ref={videoElemRef}
-                    className={
-                      wcRunning && webcamMode === 'browser'
-                        ? 'w-full h-full object-contain'
-                        : 'hidden'
-                    }
+                    className="pointer-events-none absolute h-px w-px opacity-0"
                     playsInline
                     muted
                   />
                   <canvas
-                    ref={overlayCanvasRef}
+                    ref={displayCanvasRef}
                     className={
                       wcRunning && webcamMode === 'browser'
-                        ? 'pointer-events-none absolute inset-0 w-full h-full'
+                        ? 'w-full h-full object-contain'
                         : 'hidden'
                     }
                   />

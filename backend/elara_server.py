@@ -10,6 +10,7 @@ for the Elara web frontend.
 
 import asyncio
 import base64
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 import csv
 import hashlib
@@ -157,13 +158,20 @@ def log_event_to_db(event_type: str, person_id: str, role: str = "customer", zon
 # Pre-warmed AI Pipeline State (Thread-Safe)
 # ---------------------------------------------------------------------------
 _model_lock = threading.Lock()
+_tracker_lock = threading.Lock()
 _yolo_models: Dict[str, YOLO] = {}
+_active_tracker_session: Dict[str, str] = {}
 _face_identifier: Optional[FaceIdentifier] = None
 _INFER_DEVICE = 0 if torch.cuda.is_available() else "cpu"
 _INFER_HALF = bool(torch.cuda.is_available())
 _WEBCAM_IMGSZ = 320
-_STREAM_IMGSZ = 480
+_STREAM_IMGSZ = 416
 _MAX_STREAM_WIDTH = 720
+
+# Non-blocking background face recognition worker for live streams
+_face_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="elara-face")
+_inflight_face_lock = threading.Lock()
+_inflight_face_keys: set[tuple[str, int]] = set()
 
 
 def _resize_for_stream(frame: np.ndarray, max_width: int = _MAX_STREAM_WIDTH) -> np.ndarray:
@@ -172,6 +180,16 @@ def _resize_for_stream(frame: np.ndarray, max_width: int = _MAX_STREAM_WIDTH) ->
         return frame
     scale = max_width / float(w)
     return cv2.resize(frame, (max_width, max(1, int(h * scale))), interpolation=cv2.INTER_AREA)
+
+
+def _reset_yolo_tracker(model: YOLO) -> None:
+    """Clear Ultralytics ByteTrack Kalman state so sessions never inherit stale tracks."""
+    predictor = getattr(model, "predictor", None)
+    trackers = getattr(predictor, "trackers", None) if predictor is not None else None
+    if trackers:
+        for tr in trackers:
+            if hasattr(tr, "reset"):
+                tr.reset()
 
 
 def get_ai_components(model_name: str = "yolo26n.pt"):
@@ -197,16 +215,17 @@ def _warmup_ai_components() -> None:
     try:
         model, _ = get_ai_components("yolo26n.pt")
         dummy = np.zeros((360, 640, 3), dtype=np.uint8)
-        predict_kwargs = {
-            "classes": [0],
-            "conf": 0.35,
-            "imgsz": _WEBCAM_IMGSZ,
-            "device": _INFER_DEVICE,
-            "verbose": False,
-        }
-        if _INFER_HALF:
-            predict_kwargs["half"] = True
-        model.predict(dummy, **predict_kwargs)
+        for sz in (_WEBCAM_IMGSZ, _STREAM_IMGSZ):
+            predict_kwargs = {
+                "classes": [0],
+                "conf": 0.35,
+                "imgsz": sz,
+                "device": _INFER_DEVICE,
+                "verbose": False,
+            }
+            if _INFER_HALF:
+                predict_kwargs["half"] = True
+            model.predict(dummy, **predict_kwargs)
     except Exception:
         pass
 
@@ -224,6 +243,11 @@ class PipelineSession:
             self.classifier = PersonClassifier()
             self.logged_identities.clear()
             self.frame_idx = 0
+        with _tracker_lock:
+            for mname, active_sid in list(_active_tracker_session.items()):
+                if active_sid == self.session_id and mname in _yolo_models:
+                    _reset_yolo_tracker(_yolo_models[mname])
+                    _active_tracker_session.pop(mname, None)
 
 
 _sessions: Dict[str, PipelineSession] = {}
@@ -242,6 +266,49 @@ _stream_flags: Dict[str, bool] = {}
 _stream_telemetry: Dict[str, dict] = {}
 
 
+def _submit_async_face_check(
+    face_id: FaceIdentifier,
+    session: PipelineSession,
+    tid: int,
+    person_crop: np.ndarray,
+    log_events: bool,
+) -> None:
+    """Run YuNet+SFace off the video/YOLO hot path using at most one pending check per track."""
+    key = (session.session_id, tid)
+    with _inflight_face_lock:
+        if key in _inflight_face_keys:
+            return
+        _inflight_face_keys.add(key)
+
+    crop_copy = np.ascontiguousarray(person_crop)
+
+    def _worker() -> None:
+        try:
+            name, pid, fconf = face_id.recognize_face_in_crop(crop_copy, track_id=tid)
+            if name is not None and fconf >= 70.0:
+                with session.lock:
+                    person = session.classifier.update(
+                        track_id=tid,
+                        face_name=name,
+                        face_id=pid,
+                        face_confidence=float(fconf),
+                    )
+                    if log_events and person.is_worker and person.face_name:
+                        log_key = f"{tid}_{person.face_name}"
+                        if log_key not in session.logged_identities:
+                            session.logged_identities.add(log_key)
+                            log_event_to_db(
+                                "entry",
+                                f"{person.face_name} ({person.face_id}) [{person.category}]",
+                                role=person.category.lower(),
+                            )
+        finally:
+            with _inflight_face_lock:
+                _inflight_face_keys.discard(key)
+
+    _face_executor.submit(_worker)
+
+
 def _process_frame_with_model(
     frame: np.ndarray,
     model: YOLO,
@@ -254,6 +321,7 @@ def _process_frame_with_model(
     check_face_every_frame: bool = False,
     draw_frame: bool = True,
     imgsz: int = _STREAM_IMGSZ,
+    model_key: str = "yolo26n.pt",
 ):
     """Run exact YOLO + ByteTrack + YuNet/SFace FaceIdentifier + PersonClassifier pipeline."""
     t0 = time.perf_counter()
@@ -270,7 +338,11 @@ def _process_frame_with_model(
     if _INFER_HALF:
         track_kwargs["half"] = True
 
-    results = model.track(frame, **track_kwargs)
+    with _tracker_lock:
+        if _active_tracker_session.get(model_key) != session.session_id:
+            _reset_yolo_tracker(model)
+            _active_tracker_session[model_key] = session.session_id
+        results = model.track(frame, **track_kwargs)
 
     active_people = 0
     detected_staff = []
@@ -278,12 +350,18 @@ def _process_frame_with_model(
     fh, fw = frame.shape[:2]
 
     with session.lock:
-        if results and results[0].boxes and results[0].boxes.id is not None:
-            boxes = results[0].boxes.xyxy.cpu().numpy().astype(int)
-            track_ids = results[0].boxes.id.cpu().numpy().astype(int)
-            confs = results[0].boxes.conf.cpu().numpy()
+        boxes_obj = results[0].boxes if results and len(results) > 0 else None
+        if boxes_obj is not None and len(boxes_obj) > 0:
+            boxes = boxes_obj.xyxy.cpu().numpy().astype(int)
+            confs = boxes_obj.conf.cpu().numpy()
+            if boxes_obj.id is not None:
+                track_ids = boxes_obj.id.cpu().numpy().astype(int)
+            else:
+                # Fallback ephemeral IDs on rare frames before ByteTrack confirms track ID
+                track_ids = np.array([-(i + 1) for i in range(len(boxes))], dtype=int)
 
-            for box, tid, c in zip(boxes, track_ids, confs):
+            for box, tid_raw, c in zip(boxes, track_ids, confs):
+                tid = int(tid_raw)
                 active_people += 1
                 x1, y1 = max(0, int(box[0])), max(0, int(box[1]))
                 x2, y2 = min(fw, int(box[2])), min(fh, int(box[3]))
@@ -291,10 +369,8 @@ def _process_frame_with_model(
                 face_name = face_id_str = None
                 face_conf = 0.0
 
-                existing = session.classifier.get(int(tid))
+                existing = session.classifier.get(tid)
                 already_known = existing is not None and existing.face_name is not None
-                # Check unknown tracks every frame for first 8 frames, then every 2nd frame (matches dashboard/app.py);
-                # once a staff member is identified, re-verify every 30th frame to keep FPS high.
                 should_check = (
                     check_face_every_frame
                     or existing is None
@@ -304,14 +380,17 @@ def _process_frame_with_model(
 
                 if should_check and (x2 - x1) >= 28 and (y2 - y1) >= 40:
                     person_crop = frame[y1:y2, x1:x2]
-                    name, pid, fconf = face_id.recognize_face_in_crop(person_crop, track_id=int(tid))
-                    if name is not None and fconf >= 70.0:
-                        face_name = name
-                        face_id_str = pid
-                        face_conf = float(fconf)
+                    if check_face_every_frame:
+                        name, pid, fconf = face_id.recognize_face_in_crop(person_crop, track_id=tid)
+                        if name is not None and fconf >= 70.0:
+                            face_name = name
+                            face_id_str = pid
+                            face_conf = float(fconf)
+                    else:
+                        _submit_async_face_check(face_id, session, tid, person_crop, log_events)
 
                 person = session.classifier.update(
-                    track_id=int(tid),
+                    track_id=tid,
                     face_name=face_name,
                     face_id=face_id_str,
                     face_confidence=face_conf,
@@ -337,7 +416,7 @@ def _process_frame_with_model(
 
                 detections.append(
                     {
-                        "track_id": int(tid),
+                        "track_id": tid,
                         "label": label,
                         "role": person.role,
                         "category": person.category,
@@ -371,7 +450,7 @@ def _process_frame_with_model(
                                 f"{person.face_name} ({person.face_id}) [{person.category}]",
                                 role=person.category.lower(),
                             )
-                elif person.frames_seen >= 6 and log_events:
+                elif tid > 0 and person.frames_seen >= 6 and log_events:
                     log_key = f"{tid}_customer"
                     if log_key not in session.logged_identities:
                         session.logged_identities.add(log_key)
@@ -798,6 +877,7 @@ def infer_frame(
         check_face_every_frame=bool(single_image),
         draw_frame=True,
         imgsz=640 if single_image else _STREAM_IMGSZ,
+        model_key=os.path.basename(model_name),
     )
 
     ok, enc = cv2.imencode(".jpg", annotated, [int(cv2.IMWRITE_JPEG_QUALITY), 82])
@@ -810,6 +890,15 @@ def infer_frame(
         **telemetry,
         "model_name": model_name,
     }
+
+
+def _extract_seq_and_jpeg(raw_bytes: bytes, fallback_seq: int) -> tuple[int, bytes]:
+    """Support `[4-byte uint32 LE seq][JPEG]` packets while remaining compatible with raw JPEGs."""
+    if raw_bytes[:2] == b"\xff\xd8":
+        return fallback_seq, raw_bytes
+    if len(raw_bytes) > 6 and raw_bytes[4:6] == b"\xff\xd8":
+        return int.from_bytes(raw_bytes[:4], "little"), raw_bytes[4:]
+    return fallback_seq, raw_bytes
 
 
 @app.websocket("/api/elara/ws/webcam")
@@ -826,8 +915,8 @@ async def ws_webcam_inference(websocket: WebSocket):
     session = get_session(session_id)
     frame_idx = 0
 
-    def _run_ws_frame(raw_bytes: bytes, cur_conf: float, cur_model: str, cur_idx: int) -> Optional[dict]:
-        arr = np.frombuffer(raw_bytes, dtype=np.uint8)
+    def _run_ws_frame(jpg_bytes: bytes, cur_conf: float, cur_model: str, cur_idx: int, seq: int) -> Optional[dict]:
+        arr = np.frombuffer(jpg_bytes, dtype=np.uint8)
         frame = cv2.imdecode(arr, cv2.IMREAD_COLOR)
         if frame is None:
             return None
@@ -844,7 +933,9 @@ async def ws_webcam_inference(websocket: WebSocket):
             check_face_every_frame=False,
             draw_frame=False,
             imgsz=_WEBCAM_IMGSZ,
+            model_key=os.path.basename(cur_model),
         )
+        telemetry["seq"] = seq
         return telemetry
 
     try:
@@ -852,6 +943,9 @@ async def ws_webcam_inference(websocket: WebSocket):
             msg = await websocket.receive()
             if msg.get("type") == "websocket.disconnect":
                 break
+
+            # Drain any already-buffered newer frames so we always process the latest frame
+            latest_bytes = msg.get("bytes")
             if "text" in msg and msg["text"]:
                 try:
                     cfg = json.loads(msg["text"])
@@ -865,11 +959,31 @@ async def ws_webcam_inference(websocket: WebSocket):
                 except Exception:
                     pass
                 continue
-            raw_bytes = msg.get("bytes")
-            if not raw_bytes:
+
+            while True:
+                try:
+                    queued = await asyncio.wait_for(websocket.receive(), timeout=0.0005)
+                    if queued.get("type") == "websocket.disconnect":
+                        return
+                    if "text" in queued and queued["text"]:
+                        try:
+                            cfg = json.loads(queued["text"])
+                            if "conf" in cfg:
+                                conf = float(cfg["conf"])
+                            if "model_name" in cfg:
+                                model_name = str(cfg["model_name"])
+                        except Exception:
+                            pass
+                    elif queued.get("bytes"):
+                        latest_bytes = queued["bytes"]
+                except asyncio.TimeoutError:
+                    break
+
+            if not latest_bytes:
                 continue
             frame_idx += 1
-            telemetry = await asyncio.to_thread(_run_ws_frame, raw_bytes, conf, model_name, frame_idx)
+            seq, jpg_bytes = _extract_seq_and_jpeg(latest_bytes, frame_idx)
+            telemetry = await asyncio.to_thread(_run_ws_frame, jpg_bytes, conf, model_name, frame_idx, seq)
             if telemetry is not None:
                 await websocket.send_json(telemetry)
     except WebSocketDisconnect:
@@ -929,13 +1043,30 @@ def stream_uploaded_video(
 
     def generate():
         cap = cv2.VideoCapture(video_path)
+        src_fps = float(cap.get(cv2.CAP_PROP_FPS) or 25.0)
+        if src_fps <= 1.0 or src_fps > 120.0:
+            src_fps = 25.0
         frame_idx = 0
+        start_wall = time.perf_counter()
+        model_key = os.path.basename(model_name)
         try:
             while cap.isOpened() and _stream_flags.get(safe_id, False):
+                # Keep real-time playback pace: skip outdated frames if behind wall clock
+                elapsed = time.perf_counter() - start_wall
+                expected_idx = int(elapsed * src_fps) + 1
+                skipped = 0
+                while frame_idx + 1 < expected_idx and skipped < 4:
+                    if not cap.grab():
+                        break
+                    frame_idx += 1
+                    skipped += 1
+
                 ret, frame = cap.read()
                 if not ret or frame is None:
                     if loop:
                         cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+                        frame_idx = 0
+                        start_wall = time.perf_counter()
                         continue
                     break
                 frame_idx += 1
@@ -949,15 +1080,20 @@ def stream_uploaded_video(
                     frame_idx=frame_idx,
                     hud_prefix="Elara CCTV Stream",
                     log_events=True,
+                    model_key=model_key,
                 )
                 _stream_telemetry[safe_id] = {**telemetry, "running": True}
-                ok, jpg = cv2.imencode(".jpg", annotated, [int(cv2.IMWRITE_JPEG_QUALITY), 75])
+                ok, jpg = cv2.imencode(".jpg", annotated, [int(cv2.IMWRITE_JPEG_QUALITY), 78])
                 if ok:
                     yield (
                         b"--frame\r\n"
                         b"Content-Type: image/jpeg\r\n\r\n" + jpg.tobytes() + b"\r\n"
                     )
-                time.sleep(0.001)
+                # Pace gently if processing finished ahead of real-time video frame timestamp
+                target_wall = start_wall + (frame_idx / src_fps)
+                remaining = target_wall - time.perf_counter()
+                if remaining > 0.002:
+                    time.sleep(min(remaining, 0.05))
         finally:
             cap.release()
             _stream_flags[safe_id] = False
@@ -1003,36 +1139,71 @@ def stream_server_webcam(
                 cap = cv2.VideoCapture(int(cam_index))
         else:
             cap = cv2.VideoCapture(int(cam_index))
+        cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
 
-        frame_idx = 0
+        # Dedicated capture thread overwrites a 1-slot latest frame so OpenCV buffer never lags
+        frame_lock = threading.Lock()
+        frame_event = threading.Event()
+        latest_state = {"seq": 0, "frame": None, "alive": True}
+
+        def _capture_loop():
+            try:
+                while cap.isOpened() and _stream_flags.get(stream_id, False):
+                    ret, raw = cap.read()
+                    if not ret or raw is None:
+                        break
+                    with frame_lock:
+                        latest_state["seq"] += 1
+                        latest_state["frame"] = raw
+                    frame_event.set()
+            finally:
+                latest_state["alive"] = False
+                frame_event.set()
+
+        cap_thread = threading.Thread(target=_capture_loop, daemon=True)
+        cap_thread.start()
+
+        last_seq = 0
+        model_key = os.path.basename(model_name)
         try:
-            while cap.isOpened() and _stream_flags.get(stream_id, False):
-                ret, frame = cap.read()
-                if not ret or frame is None:
-                    break
-                frame_idx += 1
-                frame = _resize_for_stream(frame)
+            while _stream_flags.get(stream_id, False):
+                if not frame_event.wait(timeout=1.0):
+                    if not latest_state["alive"]:
+                        break
+                    continue
+                frame_event.clear()
+                with frame_lock:
+                    cur_seq = latest_state["seq"]
+                    raw_frame = latest_state["frame"]
+                if raw_frame is None or cur_seq == last_seq:
+                    if not latest_state["alive"]:
+                        break
+                    continue
+                last_seq = cur_seq
+                frame = _resize_for_stream(raw_frame)
                 annotated, telemetry = _process_frame_with_model(
                     frame=frame,
                     model=model,
                     face_id=face_id,
                     session=session,
                     conf=float(conf),
-                    frame_idx=frame_idx,
+                    frame_idx=cur_seq,
                     hud_prefix="Elara Live Webcam",
                     log_events=True,
+                    imgsz=_WEBCAM_IMGSZ,
+                    model_key=model_key,
                 )
                 _stream_telemetry[stream_id] = {**telemetry, "running": True}
-                ok, jpg = cv2.imencode(".jpg", annotated, [int(cv2.IMWRITE_JPEG_QUALITY), 75])
+                ok, jpg = cv2.imencode(".jpg", annotated, [int(cv2.IMWRITE_JPEG_QUALITY), 78])
                 if ok:
                     yield (
                         b"--frame\r\n"
                         b"Content-Type: image/jpeg\r\n\r\n" + jpg.tobytes() + b"\r\n"
                     )
-                time.sleep(0.001)
         finally:
-            cap.release()
             _stream_flags[stream_id] = False
+            cap_thread.join(timeout=1.0)
+            cap.release()
             prev = _stream_telemetry.get(stream_id, {})
             _stream_telemetry[stream_id] = {**prev, "running": False}
 
