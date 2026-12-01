@@ -458,7 +458,7 @@ export function ProjectPage({ onBackHome }: ProjectPageProps) {
       seqCounterRef.current = 0;
       clearPendingBitmaps();
 
-      const MAX_IN_FLIGHT = 2;
+      const MAX_IN_FLIGHT = 1;
       const sentTimes = new Map<number, number>();
       let inFlight = 0;
       let capturing = false;
@@ -477,7 +477,7 @@ export function ProjectPage({ onBackHome }: ProjectPageProps) {
         const vid = videoElemRef.current;
         const canvas = captureCanvasRef.current;
         if (!vid || !canvas || vid.readyState < 2) {
-          window.setTimeout(pumpFrames, 15);
+          window.setTimeout(pumpFrames, 12);
           return;
         }
 
@@ -498,7 +498,7 @@ export function ProjectPage({ onBackHome }: ProjectPageProps) {
           const [bitmap, blob] = await Promise.all([
             createImageBitmap(canvas),
             new Promise<Blob | null>((resolve) =>
-              canvas.toBlob((b) => resolve(b), 'image/jpeg', 0.76),
+              canvas.toBlob((b) => resolve(b), 'image/jpeg', 0.72),
             ),
           ]);
 
