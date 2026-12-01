@@ -938,57 +938,68 @@ async def ws_webcam_inference(websocket: WebSocket):
         telemetry["seq"] = seq
         return telemetry
 
+    latest_slot: Dict[str, Optional[bytes]] = {"bytes": None}
+    latest_event = asyncio.Event()
+    disconnected = False
+
+    async def _receiver() -> None:
+        nonlocal conf, model_name, frame_idx, disconnected
+        try:
+            while True:
+                msg = await websocket.receive()
+                if msg.get("type") == "websocket.disconnect":
+                    break
+                if "text" in msg and msg["text"]:
+                    try:
+                        cfg = json.loads(msg["text"])
+                        if "conf" in cfg:
+                            conf = float(cfg["conf"])
+                        if "model_name" in cfg:
+                            model_name = str(cfg["model_name"])
+                        if cfg.get("reset"):
+                            session.reset()
+                            frame_idx = 0
+                    except Exception:
+                        pass
+                    continue
+                raw_bytes = msg.get("bytes")
+                if raw_bytes:
+                    # Overwrite any older unconsumed frame so the inference loop always gets the newest frame
+                    latest_slot["bytes"] = raw_bytes
+                    latest_event.set()
+        except WebSocketDisconnect:
+            pass
+        finally:
+            disconnected = True
+            latest_event.set()
+
+    recv_task = asyncio.create_task(_receiver())
+
     try:
         while True:
-            msg = await websocket.receive()
-            if msg.get("type") == "websocket.disconnect":
-                break
+            await latest_event.wait()
+            latest_event.clear()
+            raw_bytes = latest_slot["bytes"]
+            latest_slot["bytes"] = None
 
-            # Drain any already-buffered newer frames so we always process the latest frame
-            latest_bytes = msg.get("bytes")
-            if "text" in msg and msg["text"]:
-                try:
-                    cfg = json.loads(msg["text"])
-                    if "conf" in cfg:
-                        conf = float(cfg["conf"])
-                    if "model_name" in cfg:
-                        model_name = str(cfg["model_name"])
-                    if cfg.get("reset"):
-                        session.reset()
-                        frame_idx = 0
-                except Exception:
-                    pass
-                continue
-
-            while True:
-                try:
-                    queued = await asyncio.wait_for(websocket.receive(), timeout=0.0005)
-                    if queued.get("type") == "websocket.disconnect":
-                        return
-                    if "text" in queued and queued["text"]:
-                        try:
-                            cfg = json.loads(queued["text"])
-                            if "conf" in cfg:
-                                conf = float(cfg["conf"])
-                            if "model_name" in cfg:
-                                model_name = str(cfg["model_name"])
-                        except Exception:
-                            pass
-                    elif queued.get("bytes"):
-                        latest_bytes = queued["bytes"]
-                except asyncio.TimeoutError:
+            if raw_bytes is None:
+                if disconnected:
                     break
-
-            if not latest_bytes:
                 continue
+
             frame_idx += 1
-            seq, jpg_bytes = _extract_seq_and_jpeg(latest_bytes, frame_idx)
+            seq, jpg_bytes = _extract_seq_and_jpeg(raw_bytes, frame_idx)
             telemetry = await asyncio.to_thread(_run_ws_frame, jpg_bytes, conf, model_name, frame_idx, seq)
+            if disconnected:
+                break
             if telemetry is not None:
                 await websocket.send_json(telemetry)
+            if disconnected and latest_slot["bytes"] is None:
+                break
     except WebSocketDisconnect:
         pass
     finally:
+        recv_task.cancel()
         with _sessions_lock:
             _sessions.pop(session_id, None)
 
@@ -1089,11 +1100,12 @@ def stream_uploaded_video(
                         b"--frame\r\n"
                         b"Content-Type: image/jpeg\r\n\r\n" + jpg.tobytes() + b"\r\n"
                     )
-                # Pace gently if processing finished ahead of real-time video frame timestamp
+                # Pace gently only when substantially ahead of real-time video timestamp
+                # (avoids Windows 15.6ms timer over-sleeping on tiny sub-frame deltas)
                 target_wall = start_wall + (frame_idx / src_fps)
                 remaining = target_wall - time.perf_counter()
-                if remaining > 0.002:
-                    time.sleep(min(remaining, 0.05))
+                if remaining > 0.016:
+                    time.sleep(min(remaining - 0.008, 0.04))
         finally:
             cap.release()
             _stream_flags[safe_id] = False

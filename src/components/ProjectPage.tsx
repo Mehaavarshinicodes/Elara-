@@ -458,21 +458,30 @@ export function ProjectPage({ onBackHome }: ProjectPageProps) {
       seqCounterRef.current = 0;
       clearPendingBitmaps();
 
-      let lastSentAt = performance.now();
+      const MAX_IN_FLIGHT = 2;
+      const sentTimes = new Map<number, number>();
+      let inFlight = 0;
+      let capturing = false;
       let lastUiSyncAt = 0;
       let fpsEma = 0;
-      let capturingOrInFlight = false;
 
-      const sendNextFrame = async () => {
-        if (!wcRunningRef.current || ws.readyState !== WebSocket.OPEN || capturingOrInFlight) return;
+      const pumpFrames = async () => {
+        if (
+          !wcRunningRef.current ||
+          ws.readyState !== WebSocket.OPEN ||
+          capturing ||
+          inFlight >= MAX_IN_FLIGHT
+        ) {
+          return;
+        }
         const vid = videoElemRef.current;
         const canvas = captureCanvasRef.current;
         if (!vid || !canvas || vid.readyState < 2) {
-          window.setTimeout(sendNextFrame, 20);
+          window.setTimeout(pumpFrames, 15);
           return;
         }
 
-        capturingOrInFlight = true;
+        capturing = true;
         try {
           const vw = vid.videoWidth || 640;
           const vh = vid.videoHeight || 360;
@@ -483,16 +492,13 @@ export function ProjectPage({ onBackHome }: ProjectPageProps) {
             canvas.height = targetH;
           }
           const ctx = canvas.getContext('2d');
-          if (!ctx) {
-            capturingOrInFlight = false;
-            return;
-          }
+          if (!ctx) return;
           ctx.drawImage(vid, 0, 0, targetW, targetH);
 
           const [bitmap, blob] = await Promise.all([
             createImageBitmap(canvas),
             new Promise<Blob | null>((resolve) =>
-              canvas.toBlob((b) => resolve(b), 'image/jpeg', 0.8),
+              canvas.toBlob((b) => resolve(b), 'image/jpeg', 0.76),
             ),
           ]);
 
@@ -502,14 +508,12 @@ export function ProjectPage({ onBackHome }: ProjectPageProps) {
             } catch {
               // ignore
             }
-            capturingOrInFlight = false;
             return;
           }
 
           const seq = ++seqCounterRef.current;
-          // Bound pending bitmap buffer to avoid memory growth if frames drop
-          if (pendingBitmapsRef.current.size >= 4) {
-            clearPendingBitmaps(seq - 4);
+          if (pendingBitmapsRef.current.size >= 6) {
+            clearPendingBitmaps(seq - 6);
           }
           pendingBitmapsRef.current.set(seq, bitmap);
 
@@ -518,29 +522,41 @@ export function ProjectPage({ onBackHome }: ProjectPageProps) {
           new DataView(packet.buffer).setUint32(0, seq, true);
           packet.set(new Uint8Array(jpgBuf), 4);
 
-          lastSentAt = performance.now();
+          sentTimes.set(seq, performance.now());
+          inFlight += 1;
           ws.send(packet);
-        } catch {
-          capturingOrInFlight = false;
+        } finally {
+          capturing = false;
+          if (wcRunningRef.current && ws.readyState === WebSocket.OPEN && inFlight < MAX_IN_FLIGHT) {
+            requestAnimationFrame(() => {
+              pumpFrames();
+            });
+          }
         }
       };
 
       ws.onopen = () => {
-        sendNextFrame();
+        pumpFrames();
       };
 
       ws.onmessage = (evt) => {
         if (!wcRunningRef.current) return;
-        capturingOrInFlight = false;
+        inFlight = Math.max(0, inFlight - 1);
         try {
           const data: StreamTelemetry = JSON.parse(evt.data);
           const now = performance.now();
-          const rtt = Math.max(1, now - lastSentAt);
-          const instFps = 1000 / rtt;
+          const seq = data.seq ?? 0;
+          const sentAt = sentTimes.get(seq);
+          if (sentAt !== undefined) {
+            for (const k of sentTimes.keys()) {
+              if (k <= seq) sentTimes.delete(k);
+            }
+          }
+          const rtt = Math.max(1, now - (sentAt ?? now - 25));
+          const instFps = 1000 / Math.max(1, data.inference_ms ?? rtt);
           fpsEma = fpsEma === 0 ? instFps : fpsEma * 0.75 + instFps * 0.25;
           const enriched = { ...data, fps: Math.round(fpsEma * 10) / 10 };
 
-          const seq = data.seq ?? 0;
           const matchedBitmap = pendingBitmapsRef.current.get(seq);
           if (matchedBitmap) {
             pendingBitmapsRef.current.delete(seq);
@@ -561,7 +577,7 @@ export function ProjectPage({ onBackHome }: ProjectPageProps) {
         } catch {
           // ignore malformed payload
         }
-        sendNextFrame();
+        pumpFrames();
       };
 
       ws.onerror = () => {
