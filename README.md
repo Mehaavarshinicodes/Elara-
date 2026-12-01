@@ -10,10 +10,12 @@ Elara integrates:
 1. Create an **OAuth 2.0 Client ID** (Application type: **Web application**) in [Google Cloud Console](https://console.cloud.google.com/apis/credentials).
 2. Under **Authorized JavaScript origins**, add:
    - `http://localhost:3000`
+   - `http://localhost`
    - `http://127.0.0.1:3000`
-3. Copy `.env.example` to `.env` in `Elara/` and set your Client ID:
+3. Copy `.env.example` to `.env` in `Elara/` and set your Client ID (or multiple comma-separated IDs via `GOOGLE_CLIENT_IDS`):
    ```env
    GOOGLE_CLIENT_ID="your-client-id.apps.googleusercontent.com"
+   # GOOGLE_CLIENT_IDS="first-id.apps.googleusercontent.com,second-id.apps.googleusercontent.com"
    ```
 4. Restart the Elara backend so it loads `.env`.
 

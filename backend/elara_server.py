@@ -69,12 +69,27 @@ _load_dotenv_file(os.path.join(PROJECT_ROOT, ".env"))
 _load_dotenv_file(os.path.join(BASE_DIR, ".env"))
 
 
+def _get_google_client_ids() -> List[str]:
+    """Return all configured Google OAuth Client IDs (comma-separated, deduplicated)."""
+    raw_sources = [
+        os.environ.get("GOOGLE_CLIENT_IDS", ""),
+        os.environ.get("GOOGLE_CLIENT_ID", ""),
+        os.environ.get("VITE_GOOGLE_CLIENT_ID", ""),
+    ]
+    seen: set[str] = set()
+    result: List[str] = []
+    for src in raw_sources:
+        for part in src.split(","):
+            cid = part.strip().strip('"').strip("'")
+            if cid and cid not in seen:
+                seen.add(cid)
+                result.append(cid)
+    return result
+
+
 def _get_google_client_id() -> str:
-    return (
-        os.environ.get("GOOGLE_CLIENT_ID")
-        or os.environ.get("VITE_GOOGLE_CLIENT_ID")
-        or ""
-    ).strip()
+    ids = _get_google_client_ids()
+    return ids[0] if ids else ""
 
 
 def _get_session_secret() -> bytes:
@@ -556,10 +571,11 @@ def require_auth(request: Request) -> dict:
 
 @app.get("/api/auth/config")
 def auth_config():
-    client_id = _get_google_client_id()
+    client_ids = _get_google_client_ids()
     return {
-        "google_client_id": client_id,
-        "configured": bool(client_id),
+        "google_client_id": client_ids[0] if client_ids else "",
+        "google_client_ids": client_ids,
+        "configured": bool(client_ids),
     }
 
 
@@ -581,22 +597,25 @@ def auth_me(request: Request):
 
 @app.post("/api/auth/google")
 def auth_google(body: GoogleAuthRequest):
-    client_id = _get_google_client_id()
-    if not client_id:
+    allowed_ids = _get_google_client_ids()
+    if not allowed_ids:
         raise HTTPException(
             status_code=503,
-            detail="GOOGLE_CLIENT_ID is not configured on the Elara backend.",
+            detail="GOOGLE_CLIENT_ID / GOOGLE_CLIENT_IDS is not configured on the Elara backend.",
         )
 
     try:
+        target_aud = allowed_ids[0] if len(allowed_ids) == 1 else None
         idinfo = google_id_token.verify_oauth2_token(
             body.credential,
             google_requests.Request(),
-            client_id,
+            target_aud,
         )
     except Exception as exc:
         raise HTTPException(status_code=401, detail=f"Invalid Google credential: {exc}") from exc
 
+    if len(allowed_ids) > 1 and idinfo.get("aud") not in allowed_ids:
+        raise HTTPException(status_code=401, detail="Google token audience is not authorized")
     if idinfo.get("iss") not in ("accounts.google.com", "https://accounts.google.com"):
         raise HTTPException(status_code=401, detail="Invalid Google token issuer")
     if not idinfo.get("email_verified"):

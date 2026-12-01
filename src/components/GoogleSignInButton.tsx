@@ -68,7 +68,14 @@ interface GoogleSignInButtonProps {
 }
 
 export function GoogleSignInButton({ onSuccess }: GoogleSignInButtonProps) {
-  const { googleClientId, googleConfigured, verifyGoogleCredential, authError } = useAuth();
+  const {
+    googleClientId,
+    googleClientIds,
+    setSelectedGoogleClientId,
+    googleConfigured,
+    verifyGoogleCredential,
+    authError,
+  } = useAuth();
   const btnContainerRef = useRef<HTMLDivElement | null>(null);
   const [scriptError, setScriptError] = useState<string | null>(null);
   const [verifying, setVerifying] = useState(false);
@@ -145,6 +152,25 @@ export function GoogleSignInButton({ onSuccess }: GoogleSignInButtonProps) {
 
   return (
     <div className="space-y-3">
+      {googleClientIds.length > 1 && (
+        <div className="text-left">
+          <label className="block text-[11px] font-medium text-[#4B5563] mb-1">
+            Google OAuth Client
+          </label>
+          <select
+            value={googleClientId}
+            onChange={(e) => setSelectedGoogleClientId(e.target.value)}
+            className="w-full rounded-lg border border-[#D1D5DB] bg-white px-2.5 py-1.5 font-mono text-xs text-[#111827]"
+          >
+            {googleClientIds.map((cid, idx) => (
+              <option key={cid} value={cid}>
+                Client {idx + 1}: {cid.slice(0, 28)}...
+              </option>
+            ))}
+          </select>
+        </div>
+      )}
+
       <div className="flex justify-center min-h-[44px]">
         <div ref={btnContainerRef} aria-label="Continue with Google" />
       </div>

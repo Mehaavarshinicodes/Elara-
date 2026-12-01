@@ -18,6 +18,8 @@ interface AuthContextValue {
   user: GoogleUser | null;
   loading: boolean;
   googleClientId: string;
+  googleClientIds: string[];
+  setSelectedGoogleClientId: (clientId: string) => void;
   googleConfigured: boolean;
   authError: string | null;
   signInModalOpen: boolean;
@@ -34,6 +36,7 @@ const AuthContext = createContext<AuthContextValue | null>(null);
 export function AuthProvider({ children }: { children: ReactNode }) {
   const [user, setUser] = useState<GoogleUser | null>(null);
   const [loading, setLoading] = useState(true);
+  const [googleClientIds, setGoogleClientIds] = useState<string[]>([]);
   const [googleClientId, setGoogleClientId] = useState('');
   const [googleConfigured, setGoogleConfigured] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
@@ -48,7 +51,13 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       ]);
       if (cfgRes.ok) {
         const cfg = await cfgRes.json();
-        setGoogleClientId(cfg.google_client_id || '');
+        const ids: string[] = Array.isArray(cfg.google_client_ids)
+          ? cfg.google_client_ids
+          : cfg.google_client_id
+            ? [cfg.google_client_id]
+            : [];
+        setGoogleClientIds(ids);
+        setGoogleClientId((prev) => (prev && ids.includes(prev) ? prev : ids[0] || ''));
         setGoogleConfigured(Boolean(cfg.configured));
       }
       if (meRes.ok) {
@@ -109,6 +118,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         user,
         loading,
         googleClientId,
+        googleClientIds,
+        setSelectedGoogleClientId: setGoogleClientId,
         googleConfigured,
         authError,
         signInModalOpen,
