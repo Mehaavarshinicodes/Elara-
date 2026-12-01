@@ -174,9 +174,12 @@ def log_event_to_db(event_type: str, person_id: str, role: str = "customer", zon
 # ---------------------------------------------------------------------------
 _model_lock = threading.Lock()
 _tracker_lock = threading.Lock()
+_face_id_lock = threading.Lock()
+_blur_det_lock = threading.Lock()
 _yolo_models: Dict[str, YOLO] = {}
 _active_tracker_session: Dict[str, str] = {}
 _face_identifier: Optional[FaceIdentifier] = None
+_blur_face_detector = None
 _INFER_DEVICE = 0 if torch.cuda.is_available() else "cpu"
 _INFER_HALF = bool(torch.cuda.is_available())
 _WEBCAM_IMGSZ = 320
@@ -187,6 +190,77 @@ _MAX_STREAM_WIDTH = 720
 _face_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="elara-face")
 _inflight_face_lock = threading.Lock()
 _inflight_face_keys: set[tuple[str, int]] = set()
+
+
+def _get_blur_detector():
+    global _blur_face_detector
+    with _blur_det_lock:
+        if _blur_face_detector is None:
+            _blur_face_detector = cv2.FaceDetectorYN.create(
+                os.path.join(BASE_DIR, "models", "face_detection_yunet_2023mar.onnx"),
+                "",
+                (320, 320),
+                score_threshold=0.45,
+            )
+        return _blur_face_detector
+
+
+def _locate_customer_face_box(frame: np.ndarray, x1: int, y1: int, x2: int, y2: int) -> List[int]:
+    """Locate the face box inside a customer crop via YuNet, falling back to upper-head region."""
+    bw = x2 - x1
+    bh = y2 - y1
+    if bw >= 32 and bh >= 40:
+        head_h = max(32, int(bh * 0.62))
+        head_crop = frame[y1 : min(y2, y1 + head_h), x1:x2]
+        if head_crop.size > 0:
+            ch, cw = head_crop.shape[:2]
+            det = _get_blur_detector()
+            with _blur_det_lock:
+                det.setInputSize((cw, ch))
+                _, faces = det.detect(head_crop)
+            if faces is not None and len(faces) > 0:
+                best = max(faces, key=lambda f: f[2] * f[3])
+                fx, fy, fw_f, fh_f = float(best[0]), float(best[1]), float(best[2]), float(best[3])
+                pad_x = int(fw_f * 0.24)
+                pad_y = int(fh_f * 0.26)
+                bx1 = max(x1, x1 + int(fx) - pad_x)
+                by1 = max(y1, y1 + int(fy) - pad_y)
+                bx2 = min(x2, x1 + int(fx + fw_f) + pad_x)
+                by2 = min(y2, y1 + int(fy + fh_f) + pad_y)
+                if (bx2 - bx1) >= 12 and (by2 - by1) >= 12:
+                    return [bx1, by1, bx2, by2]
+
+    # Anatomical upper-head fallback for side/back profiles or distant shoppers
+    head_ratio = 0.52 if bh < bw * 1.35 else 0.34
+    bx1 = x1 + int(bw * 0.18)
+    bx2 = x2 - int(bw * 0.18)
+    by1 = y1 + int(bh * 0.02)
+    by2 = min(y2, y1 + max(16, int(bh * head_ratio)))
+    return [bx1, by1, max(bx1 + 12, bx2), max(by1 + 12, by2)]
+
+
+def _blur_face_region(frame: np.ndarray, face_box: List[int]) -> None:
+    """Apply irreversible pixelation + Gaussian blur inside an elliptical mask over a customer's face."""
+    bx1, by1, bx2, by2 = face_box
+    fh, fw = frame.shape[:2]
+    bx1 = max(0, bx1)
+    by1 = max(0, by1)
+    bx2 = min(fw, bx2)
+    by2 = min(fh, by2)
+    rw, rh = bx2 - bx1, by2 - by1
+    if rw < 6 or rh < 6:
+        return
+
+    roi = frame[by1:by2, bx1:bx2]
+    # Downscale mosaic + strong Gaussian blur ensures face cannot be reconstructed
+    small = cv2.resize(roi, (max(4, rw // 10), max(4, rh // 10)), interpolation=cv2.INTER_LINEAR)
+    mosaic = cv2.resize(small, (rw, rh), interpolation=cv2.INTER_NEAREST)
+    ksize = max(15, (min(rw, rh) // 2) | 1)
+    blurred = cv2.GaussianBlur(mosaic, (ksize, ksize), 0)
+
+    mask = np.zeros((rh, rw), dtype=np.uint8)
+    cv2.ellipse(mask, (rw // 2, rh // 2), (max(2, rw // 2), max(2, rh // 2)), 0, 0, 360, 255, -1)
+    roi[mask > 0] = blurred[mask > 0]
 
 
 def _resize_for_stream(frame: np.ndarray, max_width: int = _MAX_STREAM_WIDTH) -> np.ndarray:
@@ -229,6 +303,7 @@ def _warmup_ai_components() -> None:
     """Pre-load default YOLO26 + YuNet/SFace weights and run one dummy inference pass."""
     try:
         model, _ = get_ai_components("yolo26n.pt")
+        _get_blur_detector()
         dummy = np.zeros((360, 640, 3), dtype=np.uint8)
         for sz in (_WEBCAM_IMGSZ, _STREAM_IMGSZ):
             predict_kwargs = {
@@ -299,7 +374,8 @@ def _submit_async_face_check(
 
     def _worker() -> None:
         try:
-            name, pid, fconf = face_id.recognize_face_in_crop(crop_copy, track_id=tid)
+            with _face_id_lock:
+                name, pid, fconf = face_id.recognize_face_in_crop(crop_copy, track_id=tid)
             if name is not None and fconf >= 70.0:
                 with session.lock:
                     person = session.classifier.update(
@@ -364,6 +440,8 @@ def _process_frame_with_model(
     detections = []
     fh, fw = frame.shape[:2]
 
+    pending_draw = []
+
     with session.lock:
         boxes_obj = results[0].boxes if results and len(results) > 0 else None
         if boxes_obj is not None and len(boxes_obj) > 0:
@@ -386,17 +464,20 @@ def _process_frame_with_model(
 
                 existing = session.classifier.get(tid)
                 already_known = existing is not None and existing.face_name is not None
+                # Sync check on first sighting (existing is None) or snapshot mode so employees stay unblurred
+                # and customers are blurred immediately from frame 1 without exposing their face.
+                run_sync = check_face_every_frame or (existing is None)
                 should_check = (
-                    check_face_every_frame
-                    or existing is None
+                    run_sync
                     or (not already_known and (existing.frames_seen <= 8 or frame_idx % 2 == 0))
                     or (already_known and frame_idx % 30 == 0)
                 )
 
                 if should_check and (x2 - x1) >= 28 and (y2 - y1) >= 40:
                     person_crop = frame[y1:y2, x1:x2]
-                    if check_face_every_frame:
-                        name, pid, fconf = face_id.recognize_face_in_crop(person_crop, track_id=tid)
+                    if run_sync:
+                        with _face_id_lock:
+                            name, pid, fconf = face_id.recognize_face_in_crop(person_crop, track_id=tid)
                         if name is not None and fconf >= 70.0:
                             face_name = name
                             face_id_str = pid
@@ -415,19 +496,11 @@ def _process_frame_with_model(
                 color_hex = f"#{colour[2]:02x}{colour[1]:02x}{colour[0]:02x}"
                 label = person.display_label
 
+                # Only customers get their face blurred; registered staff (Visionary/Hacker/Hustler/Worker) stay visible
+                customer_face_box = None if person.is_worker else _locate_customer_face_box(frame, x1, y1, x2, y2)
+
                 if draw_frame:
-                    cv2.rectangle(frame, (x1, y1), (x2, y2), colour, 2)
-                    (tw, th), _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.55, 2)
-                    cv2.rectangle(frame, (x1, max(0, y1 - th - 12)), (x1 + tw + 10, y1), colour, -1)
-                    cv2.putText(
-                        frame,
-                        label,
-                        (x1 + 5, max(th + 4, y1 - 6)),
-                        cv2.FONT_HERSHEY_SIMPLEX,
-                        0.55,
-                        (0, 0, 0),
-                        2,
-                    )
+                    pending_draw.append((person, x1, y1, x2, y2, colour, label, customer_face_box))
 
                 detections.append(
                     {
@@ -443,6 +516,7 @@ def _process_frame_with_model(
                         "face_id": person.face_id,
                         "face_confidence": round(float(person.face_confidence), 1),
                         "box": [x1, y1, x2, y2],
+                        "face_box": customer_face_box,
                     }
                 )
 
@@ -474,6 +548,24 @@ def _process_frame_with_model(
         counts = session.classifier.active_counts()
 
     if draw_frame:
+        # Apply customer face blur first (after all raw crops have been read), then draw boxes/labels
+        for _person, _x1, _y1, _x2, _y2, _colour, _label, face_box in pending_draw:
+            if face_box is not None:
+                _blur_face_region(frame, face_box)
+        for _person, x1, y1, x2, y2, colour, label, _face_box in pending_draw:
+            cv2.rectangle(frame, (x1, y1), (x2, y2), colour, 2)
+            (tw, th), _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.55, 2)
+            cv2.rectangle(frame, (x1, max(0, y1 - th - 12)), (x1 + tw + 10, y1), colour, -1)
+            cv2.putText(
+                frame,
+                label,
+                (x1 + 5, max(th + 4, y1 - 6)),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.55,
+                (0, 0, 0),
+                2,
+            )
+
         cv2.rectangle(frame, (0, 0), (fw, 46), (15, 15, 25), -1)
         hud_text = (
             f"{hud_prefix}  |  People: {active_people}  |  "

@@ -89,6 +89,7 @@ interface DetectionBox {
   badge_text?: string;
   confidence: number;
   box: [number, number, number, number];
+  face_box?: [number, number, number, number] | null;
 }
 
 interface StreamTelemetry {
@@ -147,6 +148,7 @@ export function ProjectPage({ onBackHome }: ProjectPageProps) {
   const videoElemRef = useRef<HTMLVideoElement | null>(null);
   const captureCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const displayCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const blurMosaicCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const mediaStreamRef = useRef<MediaStream | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
   const wcRunningRef = useRef(false);
@@ -378,6 +380,49 @@ export function ProjectPage({ onBackHome }: ProjectPageProps) {
         } catch {
           // ignore
         }
+      }
+
+      // Blur customer faces before drawing bounding boxes & labels; registered employees remain visible
+      if (!blurMosaicCanvasRef.current) {
+        blurMosaicCanvasRef.current = document.createElement('canvas');
+      }
+      const mosaicCanvas = blurMosaicCanvasRef.current;
+      const mosaicCtx = mosaicCanvas.getContext('2d');
+
+      for (const det of data.detections || []) {
+        if (det.is_worker || !det.face_box) continue;
+        const [fx1, fy1, fx2, fy2] = det.face_box;
+        const bx = Math.max(0, fx1);
+        const by = Math.max(0, fy1);
+        const bw = Math.min(w, fx2) - bx;
+        const bh = Math.min(h, fy2) - by;
+        if (bw < 6 || bh < 6) continue;
+
+        ctx.save();
+        ctx.beginPath();
+        ctx.ellipse(bx + bw / 2, by + bh / 2, bw / 2, bh / 2, 0, 0, Math.PI * 2);
+        ctx.clip();
+
+        if (mosaicCtx) {
+          const mw = Math.max(4, Math.floor(bw / 10));
+          const mh = Math.max(4, Math.floor(bh / 10));
+          if (mosaicCanvas.width !== mw || mosaicCanvas.height !== mh) {
+            mosaicCanvas.width = mw;
+            mosaicCanvas.height = mh;
+          }
+          mosaicCtx.imageSmoothingEnabled = true;
+          mosaicCtx.drawImage(canvas, bx, by, bw, bh, 0, 0, mw, mh);
+          ctx.imageSmoothingEnabled = false;
+          ctx.filter = 'blur(10px)';
+          ctx.drawImage(mosaicCanvas, 0, 0, mw, mh, bx - 4, by - 4, bw + 8, bh + 8);
+          ctx.filter = 'none';
+          ctx.imageSmoothingEnabled = true;
+        } else {
+          ctx.filter = 'blur(18px)';
+          ctx.drawImage(canvas, bx, by, bw, bh, bx, by, bw, bh);
+          ctx.filter = 'none';
+        }
+        ctx.restore();
       }
 
       // Draw exact bounding boxes & labels corresponding to this exact frame seq
